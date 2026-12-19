@@ -122,13 +122,15 @@ steps.
 
 ### Recipes
 
-[docs/recipes.md](docs/recipes.md) shows how to combine these steps into five jobs:
+[docs/recipes.md](docs/recipes.md) shows how to combine these steps into larger jobs:
 
 - decoding scaled samples from fixed-size records
 - finding the lowest and highest sample of each bucket
 - smoothing a signal with a moving average
 - computing a CRC
 - encoding rows with nullable fields
+- reordering the channels of pixels and converting pixels to greyscale
+- filtering the rows of a PNG image
 
 ## Plans
 

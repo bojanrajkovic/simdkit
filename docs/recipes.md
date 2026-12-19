@@ -1,8 +1,8 @@
 # Recipes
 
 simdkit provides general steps and leaves file formats and checksums to the caller. These recipes
-build four format-specific jobs from its steps. `packages/simdkit/test/recipes.test.ts` compares
-the output of the CRC and row recipes with plain loops.
+build format-specific jobs from its steps. `packages/simdkit/test/recipes.test.ts` compares the
+output of the moving-average, CRC, row, pixel, and PNG filter recipes with plain loops.
 
 ## Decode scaled samples from fixed-size records
 
@@ -258,3 +258,138 @@ const anyNaN = plan().load("f64").isNaN().as("nan").reduce({ found: { any: "nan"
 
 The plans write one column at a time across the whole output. Encode a few thousand rows per call
 so the output stays in the CPU's cache.
+
+## Reorder the channels of pixels and convert pixels to greyscale
+
+An image in memory is usually four bytes per pixel: red, green, blue, and alpha, in an order that
+depends on where the image came from. `shuffle` reorders the bytes within each pixel. This call
+converts BGRA pixels to RGBA in place:
+
+```ts
+import { shuffle } from "simdkit/convert";
+
+shuffle(pixels, [2, 1, 0, 3], pixels); // `pixels` is a Uint8Array
+```
+
+A greyscale image stores one byte per pixel, which is a weighted sum of the pixel's red, green, and
+blue values. The weights 77, 150, and 29 add up to 256, so the sum fits in 16 bits, and shifting
+it right by 8 divides it by 256. `loadRuns` reads one channel from every pixel, and each plan adds its channel to the sum that
+the plan before it stored.
+
+```ts
+import { input, plan } from "simdkit/plan";
+
+const channel = { every: 4, count: 1 } as const;
+
+const red = plan()
+  .loadRuns("u8", { ...channel, at: 0 })
+  .cast("u16")
+  .mul(77)
+  .store();
+const green = plan()
+  .loadRuns("u8", { ...channel, at: 1 })
+  .cast("u16")
+  .mulAdd(150, input("sum"))
+  .store();
+const blue = plan()
+  .loadRuns("u8", { ...channel, at: 2 })
+  .cast("u16")
+  .mulAdd(29, input("sum"))
+  .shiftRight(8)
+  .cast("u8")
+  .store();
+
+const partial = red.run(rgba, {});
+const sum = green.run(rgba, { sum: partial });
+const grey = blue.run(rgba, { sum }); // a Uint8Array with one byte for each pixel
+```
+
+A side input has the stream's element type, so the recipe passes the 16-bit sums to the next
+plan as a `Uint16Array`. To convert many images, pass each run an output array and reuse the two
+`Uint16Array`s.
+
+## Filter the rows of a PNG image
+
+A PNG encoder filters each row of pixels before it compresses the row. A filter predicts each
+byte from the bytes around it and stores the byte minus the prediction, modulo 256. A good
+prediction leaves mostly small values, which compress well.
+
+```
+ row above:    ...  c  b  ...
+ current row:  ...  a  x  ...
+```
+
+`x` is the byte to filter. `a` is the byte one pixel to the left of `x`, in the same channel. `b`
+is the byte above `x`, and `c` is the byte above `a`. The Sub filter predicts `a`, the Up filter predicts `b`, and the Average filter predicts
+`floor((a + b) / 2)`.
+
+Every prediction reads unfiltered bytes, so a plan can filter all the bytes of a row at once. Sub
+and Up are the same plan with a different side input. `a + b` needs nine bits, so the recipe computes
+the Average prediction as `(a & b) + ((a ^ b) >> 1)`. Every intermediate value of that expression
+fits in a byte.
+
+```ts
+import { input, plan } from "simdkit/plan";
+
+const difference = plan().load("u8").sub(input("predicted")).store();
+const shared = plan().load("u8").bitAnd(input("above")).store();
+const mean = plan()
+  .load("u8")
+  .bitXor(input("above"))
+  .shiftRight(1)
+  .add(input("shared"))
+  .store();
+
+// Each buffer starts with one pixel of zeros, so the first pixel has a left neighbor.
+const current = new Uint8Array(pixelBytes + rowBytes);
+const prior = new Uint8Array(pixelBytes + rowBytes);
+const row = current.subarray(pixelBytes);
+const left = current.subarray(0, rowBytes);
+const above = prior.subarray(pixelBytes);
+
+const scratch = new Uint8Array(rowBytes);
+const predicted = new Uint8Array(rowBytes);
+const candidates = [0, 1, 2, 3].map(() => new Uint8Array(rowBytes));
+
+// The index of a candidate is its PNG filter type: None, Sub, Up, Average.
+candidates[0].set(row);
+difference.run(row, { predicted: left }, candidates[1]);
+difference.run(row, { predicted: above }, candidates[2]);
+shared.run(left, { above }, scratch);
+mean.run(left, { above, shared: scratch }, predicted);
+difference.run(row, { predicted }, candidates[3]);
+```
+
+An encoder keeps the candidate that it expects to compress best. A common way to estimate
+that is to read each filtered byte as a signed value, add up the absolute values, and keep the
+candidate with the lowest sum. The recipe reads the signed values through an `Int8Array` view of
+each candidate, which avoids a copy. The plan casts them to `i32` before `abs`, because the
+absolute value of -128 doesn't fit in 8 bits.
+
+```ts
+const cost = plan().load("i8").cast("i32").abs().reduce({ total: "sum" });
+
+let best = 0;
+let lowest = Infinity;
+
+candidates.forEach((candidate, type) => {
+  const signed = new Int8Array(candidate.buffer, candidate.byteOffset, candidate.length);
+  const { total } = cost.run(signed, {});
+
+  if (total[0] < lowest) {
+    best = type;
+    lowest = total[0];
+  }
+});
+
+// Write the byte `best` and then `candidates[best]` to the compressor.
+```
+
+The recipe leaves out PNG's fifth filter, Paeth, which predicts whichever of `a`, `b`, and `c` is
+closest to `a + b - c`. A plan can compare its stream only with a number or a side input. Paeth
+compares three computed distances with each other, so it needs one run for each distance and one
+run for each comparison.
+
+A decoder reverses a filter by adding the prediction back. To reverse Up, use the `difference`
+plan with `add` in place of `sub`. Reversing Sub, Average, or Paeth needs the decoded byte to the left
+of each byte, so a plan can't compute the bytes of a row independently.

@@ -1,7 +1,9 @@
-// Checks the moving-average, CRC, and row recipes from docs/recipes.md against plain loops.
+// Checks the moving-average, CRC, row, pixel, and PNG filter recipes from docs/recipes.md against
+// plain loops.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { shuffle } from "../src/convert.ts";
 import { clmulFold } from "../src/gf2.ts";
 import { fillPattern } from "../src/move.ts";
 import { input, plan } from "../src/plan.ts";
@@ -207,5 +209,143 @@ test("the COPY rows recipe matches a DataView encoder, with and without nulls", 
     const columns = [column(), column()] as const;
 
     assert.deepEqual(copyRows(columns), copyRowsWithDataView(columns), `${nulls * 100}% null`);
+  }
+});
+
+test("the channel-order recipe swaps red and blue in place", () => {
+  const random = sequence(5);
+  const bgra = Uint8Array.from({ length: 4 * 1500 }, () => Math.floor(random() * 256));
+  const expected = new Uint8Array(bgra.length);
+
+  for (let at = 0; at < bgra.length; at += 4) {
+    expected.set([bgra[at + 2]!, bgra[at + 1]!, bgra[at]!, bgra[at + 3]!], at);
+  }
+
+  assert.equal(shuffle(bgra, [2, 1, 0, 3], bgra), bgra);
+  assert.deepEqual(bgra, expected);
+});
+
+test("the greyscale recipe matches integer arithmetic on each pixel", () => {
+  const channel = { every: 4, count: 1 } as const;
+  const red = plan()
+    .loadRuns("u8", { ...channel, at: 0 })
+    .cast("u16")
+    .mul(77)
+    .store();
+  const green = plan()
+    .loadRuns("u8", { ...channel, at: 1 })
+    .cast("u16")
+    .mulAdd(150, input("sum"))
+    .store();
+  const blue = plan()
+    .loadRuns("u8", { ...channel, at: 2 })
+    .cast("u16")
+    .mulAdd(29, input("sum"))
+    .shiftRight(8)
+    .cast("u8")
+    .store();
+  const random = sequence(9);
+
+  for (const pixels of [0, 1, 255, 3000]) {
+    const rgba = Uint8Array.from({ length: 4 * pixels }, () => Math.floor(random() * 256));
+
+    // Makes the first pixel white. The three weights add up to 256, so white must convert to 255.
+    rgba.fill(255, 0, Math.min(4, rgba.length));
+
+    const partial = red.run(rgba, {});
+    const sum = green.run(rgba, { sum: partial });
+    const grey = blue.run(rgba, { sum });
+
+    for (let pixel = 0; pixel < pixels; pixel += 1) {
+      const at = 4 * pixel;
+      const expected = (77 * rgba[at]! + 150 * rgba[at + 1]! + 29 * rgba[at + 2]!) >> 8;
+
+      assert.equal(grey[pixel], expected, `pixel ${pixel} of ${pixels}`);
+    }
+  }
+});
+
+// The PNG recipe filters one row of pixels. A filter predicts each byte from the byte one pixel
+// to its left and the byte above it, and stores the byte minus the prediction, modulo 256.
+
+/** Filters `row` with a plain loop. Returns one array for each PNG filter type, 0 to 3. */
+function filterWithLoops(row: Uint8Array, above: Uint8Array, pixelBytes: number): Uint8Array[] {
+  const filtered = [0, 1, 2, 3].map(() => new Uint8Array(row.length));
+
+  for (let i = 0; i < row.length; i += 1) {
+    const left = row[i - pixelBytes] ?? 0;
+    const up = above[i] ?? 0;
+
+    filtered[0]![i] = row[i]!;
+    filtered[1]![i] = row[i]! - left;
+    filtered[2]![i] = row[i]! - up;
+    filtered[3]![i] = row[i]! - ((left + up) >> 1);
+  }
+
+  return filtered;
+}
+
+/** Reads each byte of `filtered` as a signed value and returns the sum of the absolute values. */
+function costWithLoop(filtered: Uint8Array): number {
+  let cost = 0;
+
+  for (const byte of filtered) {
+    cost += byte < 128 ? byte : 256 - byte;
+  }
+
+  return cost;
+}
+
+test("the PNG filter recipe matches plain loops and picks the cheapest filter", () => {
+  const difference = plan().load("u8").sub(input("predicted")).store();
+  const shared = plan().load("u8").bitAnd(input("above")).store();
+  const mean = plan().load("u8").bitXor(input("above")).shiftRight(1).add(input("shared")).store();
+  const cost = plan().load("i8").cast("i32").abs().reduce({ total: "sum" });
+  const random = sequence(21);
+
+  for (const [pixelBytes, pixels] of [
+    [1, 1],
+    [3, 5],
+    [4, 700],
+    [8, 1300],
+  ] as const) {
+    const rowBytes = pixelBytes * pixels;
+    // Each buffer starts with one pixel of zeros, so the first pixel has a left neighbor.
+    const current = new Uint8Array(pixelBytes + rowBytes);
+    const prior = new Uint8Array(pixelBytes + rowBytes);
+    const row = current.subarray(pixelBytes);
+    const left = current.subarray(0, rowBytes);
+    const above = prior.subarray(pixelBytes);
+    // Fills `target` with a slow gradient and some noise, so that the filters have different costs.
+    const fill = (target: Uint8Array, step: number): void => {
+      for (let i = 0; i < target.length; i += 1) {
+        target[i] = Math.floor(i / pixelBytes) * step + (random() < 0.2 ? random() * 256 : 0);
+      }
+    };
+
+    fill(row, 3);
+    fill(above, 2);
+
+    const scratch = new Uint8Array(rowBytes);
+    const predicted = new Uint8Array(rowBytes);
+    const candidates = [0, 1, 2, 3].map(() => new Uint8Array(rowBytes));
+
+    candidates[0]!.set(row);
+    difference.run(row, { predicted: left }, candidates[1]);
+    difference.run(row, { predicted: above }, candidates[2]);
+    shared.run(left, { above }, scratch);
+    mean.run(left, { above, shared: scratch }, predicted);
+    difference.run(row, { predicted }, candidates[3]);
+
+    const expected = filterWithLoops(row, above, pixelBytes);
+    const costs = candidates.map((candidate, type) => {
+      assert.deepEqual(candidate, expected[type], `filter ${type}, ${pixelBytes} bytes per pixel`);
+
+      const signed = new Int8Array(candidate.buffer, candidate.byteOffset, candidate.length);
+
+      return cost.run(signed, {}).total[0]!;
+    });
+
+    assert.deepEqual(costs, expected.map(costWithLoop));
   }
 });
