@@ -3,6 +3,16 @@
 simdkit provides SIMD array primitives for JavaScript and TypeScript. The kernels are written in
 Rust, and Node calls them through Node-API. They read and write typed arrays without copying.
 
+## Install
+
+```sh
+npm install simdkit
+```
+
+The package includes prebuilt addons for Linux on x64 and arm64, with glibc or musl, and for
+macOS on arm64. On any other platform, importing a simdkit module throws an error. The package
+requires Node 24 or later, and it also loads in Bun and Deno.
+
 ## Use
 
 Build a plan once, then run it as often as you like. This plan decodes EDF samples: it reads a run
@@ -175,7 +185,7 @@ Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test
 The Package workflow builds the addon for Linux on x64 and arm64, with glibc and with musl, and
 for macOS on arm64. It tests each addon and packs all five into one npm tarball. A manual run
 uploads the tarball as a workflow artifact. A run for a `v*` tag also attaches the tarball to the
-tag's GitHub release. The workflow doesn't publish to a registry.
+tag's GitHub release. A maintainer publishes that tarball to npm with `npm publish`.
 
 The Release workflow runs Release Please, which reads the commits on `main` and keeps open a pull
 request that bumps the version. When that pull request merges, Release Please creates the
