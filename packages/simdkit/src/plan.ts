@@ -428,6 +428,19 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
     return this.#arith("mul", value);
   }
 
+  /** Divides each element by `value`. The elements must be floats. */
+  div<V extends Operand>(value: V) {
+    return this.#arith("div", value);
+  }
+
+  /**
+   * Rounds each element to the nearest integer, or toward positive infinity for a tie, as
+   * `Math.round` does. Integer elements stay unchanged.
+   */
+  round() {
+    return this.#step<D, A, I, M>((draft) => draft.step({ op: "round" }));
+  }
+
   /** Replaces each element with `value` where `value` is smaller. */
   minimum<V extends Operand>(value: V) {
     return this.#arith("minimum", value);

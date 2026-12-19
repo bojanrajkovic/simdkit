@@ -699,3 +699,59 @@ fn a_shuffle_group_can_span_two_runs() {
         expected
     );
 }
+
+#[test]
+fn round_rounds_a_tie_up_and_returns_a_zero_with_the_sign_of_its_input() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "f64"},
+        "steps": [{"op": "round"}],
+        "sink": {"to": "store"},
+        "args": 0,
+        "inputs": [],
+        "masks": 0,
+    }));
+    let cases: [(f64, f64); 12] = [
+        (0.5, 1.0),
+        (1.5, 2.0),
+        (2.5, 3.0),
+        (-0.5, -0.0),
+        (-1.5, -1.0),
+        (-2.5, -2.0),
+        (0.49999999999999994, 0.0),
+        (-0.2, -0.0),
+        (-0.0, -0.0),
+        (4503599627370497.0, 4503599627370497.0),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        (f64::NAN, f64::NAN),
+    ];
+    let input: Vec<f64> = cases.iter().map(|case| case.0).collect();
+    let found: Vec<f64> = values(&run(&mut plan, bytes(&input), &[], &[], 8));
+
+    for ((value, expected), found) in cases.iter().zip(&found) {
+        assert!(
+            found.to_bits() == expected.to_bits() || (found.is_nan() && expected.is_nan()),
+            "round({value}) is {found}, not {expected}"
+        );
+    }
+}
+
+#[test]
+fn plan_new_rejects_a_divide_step_on_integer_elements() {
+    let spec = json!({
+        "source": {"from": "load", "dtype": "i32"},
+        "steps": [{"op": "arith", "kind": "div", "value": {"arg": 0}}],
+        "sink": {"to": "store"},
+        "args": 1,
+        "inputs": [],
+        "masks": 0,
+    });
+    let error = Plan::new(serde_json::from_value(spec).unwrap()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        PlanError::DivideInteger {
+            step: 0,
+            found: DType::I32
+        }
+    ));
+}

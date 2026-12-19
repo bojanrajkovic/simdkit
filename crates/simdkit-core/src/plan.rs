@@ -75,6 +75,8 @@ pub enum Step {
         a: Value,
         b: Value,
     },
+    /// Rounds each element to the nearest integer, or toward positive infinity for a tie.
+    Round,
     /// Rearranges the bytes within each group of `order.len()` bytes.
     Shuffle {
         order: Vec<u8>,
@@ -446,6 +448,8 @@ pub enum PlanError {
         "step {step} is a bitwise step, which takes integers, but the element type is {found:?}"
     )]
     BitwiseFloat { step: usize, found: DType },
+    #[error("step {step} is a divide step, which takes floats, but the element type is {found:?}")]
+    DivideInteger { step: usize, found: DType },
     #[error("clmulFold reads bytes, but the stream's element type is {found:?}")]
     FoldType { found: DType },
     #[error("a reduce sink needs at least one reducer")]
@@ -590,8 +594,16 @@ impl Checker<'_> {
                     });
                 }
 
+                if kind == Arith::Div && !self.dtype.is_float() {
+                    return Err(PlanError::DivideInteger {
+                        step: self.step,
+                        found: self.dtype,
+                    });
+                }
+
                 self.value(value)?
             }
+            Step::Round => {}
             Step::MulAdd { a, b } => {
                 self.value(a)?;
                 self.value(b)?;

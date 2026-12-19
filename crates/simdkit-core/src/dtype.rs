@@ -102,6 +102,13 @@ pub trait Element: Pod + PartialOrd + Send + Sync {
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
+    /// Returns `self / other`. The integer implementations return 0 for a zero divisor. A plan never
+    /// calls them, because `Plan::new` rejects a divide step on integer elements.
+    fn div(self, other: Self) -> Self;
+    /// Returns the nearest integer, or the next integer toward positive infinity for a tie, as
+    /// JavaScript's `Math.round` does. A zero result has the sign of `self`. The integer
+    /// implementations return `self`.
+    fn round(self) -> Self;
     /// Returns `self * a + b`. A float rounds after the multiply and again after the add, as
     /// JavaScript does.
     fn mul_add(self, a: Self, b: Self) -> Self;
@@ -169,6 +176,14 @@ macro_rules! impl_element {
                 self.wrapping_mul(other)
             }
             #[inline(always)]
+            fn div(self, other: Self) -> Self {
+                self.checked_div(other).unwrap_or(0)
+            }
+            #[inline(always)]
+            fn round(self) -> Self {
+                self
+            }
+            #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {
                 self.wrapping_mul(a).wrapping_add(b)
             }
@@ -227,6 +242,18 @@ macro_rules! impl_element {
             #[inline(always)]
             fn mul(self, other: Self) -> Self {
                 self * other
+            }
+            #[inline(always)]
+            fn div(self, other: Self) -> Self {
+                self / other
+            }
+            #[inline(always)]
+            fn round(self) -> Self {
+                // Adding 0.5 before `floor` would round the largest value below 0.5 up to 1.
+                let floor = self.floor();
+                let rounded = if self - floor >= 0.5 { floor + 1.0 } else { floor };
+
+                rounded.copysign(self)
             }
             #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {

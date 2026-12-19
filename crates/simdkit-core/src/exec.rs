@@ -959,6 +959,7 @@ impl Plan {
                             })
                         });
                     }),
+                    Step::Round => with_type!(dtype, T => kernels::round::<T>(data!(T, len))),
                     Step::Shuffle { ref order } => {
                         kernels::shuffle(bytes!(len * dtype.size()), order);
                     }

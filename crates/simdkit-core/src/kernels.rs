@@ -52,6 +52,8 @@ pub enum Arith {
     Add,
     Sub,
     Mul,
+    /// Divides each element by the operand. `Div` requires float elements.
+    Div,
     /// Replaces each element with the smaller of the element and the operand. When either is NaN,
     /// the element stays unchanged.
     Minimum,
@@ -122,6 +124,7 @@ pub fn arith<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], op: Arith, othe
         Arith::Add => map(data, other, T::add),
         Arith::Sub => map(data, other, T::sub),
         Arith::Mul => map(data, other, T::mul),
+        Arith::Div => map(data, other, T::div),
         Arith::Minimum => map(data, other, |x, y| if y < x { y } else { x }),
         Arith::Maximum => map(data, other, |x, y| if y > x { y } else { x }),
         Arith::And => map(data, other, T::bit_and),
@@ -233,6 +236,14 @@ pub fn cast_scale<S: Simd, A: Element + CastTo<B>, B: Element>(
                 };
             }
         }
+    }
+}
+
+/// Rounds each element to the nearest integer, or toward positive infinity for a tie.
+#[with_simd]
+pub fn round<S: Simd, T: Element>(data: &mut [T]) {
+    for value in data {
+        *value = value.round();
     }
 }
 

@@ -11,7 +11,9 @@
 
 import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
 
-function arith(op: "add" | "sub" | "mul" | "minimum" | "maximum" | "bitAnd" | "bitOr" | "bitXor") {
+function arith(
+  op: "add" | "sub" | "mul" | "div" | "minimum" | "maximum" | "bitAnd" | "bitOr" | "bitXor",
+) {
   return <T extends TypedArray>(a: T, b: T | number, out?: T): T => {
     const dtype = dtypeOf(a);
     const plan = cached(`${op} ${dtype} ${typeof b}`, () =>
@@ -31,6 +33,9 @@ export const sub = arith("sub");
 /** Returns `a * b` for each element. Integers wrap. */
 export const mul = arith("mul");
 
+/** Returns `a / b` for each element. The arrays must hold floats. */
+export const div = arith("div");
+
 /** Returns the smaller of `a` and `b` for each element. */
 export const minimum = arith("minimum");
 
@@ -49,6 +54,17 @@ export const bitOr = arith("bitOr");
 
 /** Returns the bitwise XOR of `a` and `b` for each element. The arrays must hold integers. */
 export const bitXor = arith("bitXor");
+
+/**
+ * Returns each element rounded to the nearest integer, or toward positive infinity for a tie, as
+ * `Math.round` does.
+ */
+export function round<T extends Float32Array | Float64Array>(a: T, out?: T): T {
+  const dtype = dtypeOf(a);
+  const plan = cached(`round ${dtype}`, () => stream(dtype).round().store());
+
+  return plan.run(a, {}, out) as T;
+}
 
 /** Returns `x * a + b` for each element. */
 export function mulAdd<T extends TypedArray>(x: T, a: T | number, b: T | number, out?: T): T {

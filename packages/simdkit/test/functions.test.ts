@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { add, bitAnd, bitOr, bitXor, maximum, mul, mulAdd } from "../src/arith.ts";
+import { add, bitAnd, bitOr, bitXor, div, maximum, mul, mulAdd, round } from "../src/arith.ts";
 import { between, gt, isNaN } from "../src/compare.ts";
 import { byteSwap, cast, shuffle } from "../src/convert.ts";
 import { clmulFold } from "../src/gf2.ts";
@@ -16,6 +16,50 @@ test("arithmetic takes a number or an array as its second operand", () => {
   assert.deepEqual(mul(a, new Float32Array([2, 3, 4])), new Float32Array([2, 6, 12]));
   assert.deepEqual(maximum(new Int16Array([-5, 5]), 0), new Int16Array([0, 5]));
   assert.deepEqual(mulAdd(a, 2, new Float32Array([1, 1, 1])), new Float32Array([3, 5, 7]));
+});
+
+test("round matches Math.round, including ties, negative zero, and large values", () => {
+  const values = [
+    0.5,
+    1.5,
+    2.5,
+    -0.5,
+    -1.5,
+    -2.5,
+    0.49999999999999994,
+    -0.49999999999999994,
+    0,
+    -0,
+    -0.2,
+    1.4999999999999998,
+    2 ** 52 + 1,
+    -(2 ** 52) - 1,
+    4503599627370495.5,
+    1e300,
+    -1e300,
+    Infinity,
+    -Infinity,
+    Number.NaN,
+    68.4 * 1e7,
+    (68.4 / 60) * 1e7,
+  ];
+  const found = round(new Float64Array(values));
+
+  for (const [index, value] of values.entries()) {
+    assert.ok(Object.is(found[index], Math.round(value)), `round(${value}) is ${found[index]}`);
+  }
+
+  assert.deepEqual(round(new Float32Array([0.5, -0.5, 2.5])), new Float32Array([1, -0, 3]));
+});
+
+test("div divides floats and rejects integers", () => {
+  assert.deepEqual(div(new Float64Array([1, 7, -3]), 4), new Float64Array([0.25, 1.75, -0.75]));
+
+  const byZero = div(new Float64Array([1, 0]), new Float64Array([0, 0]));
+
+  assert.equal(byZero[0], Infinity);
+  assert.ok(Number.isNaN(byZero[1]));
+  assert.throws(() => div(new Int32Array([4]), 2), TypeError);
 });
 
 test("a function writes to out, and out can be the input", () => {
