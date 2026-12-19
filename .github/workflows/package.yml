@@ -1,12 +1,12 @@
 # Builds the addon for every supported platform, packs the addons into one npm tarball, and
-# attests the tarball. A run for a release tag also attaches the tarball to the tag's GitHub
+# attests the tarball when the repository is public. A run for a release tag also attaches the tarball to the tag's GitHub
 # release. The workflow doesn't publish to a registry.
 name: Package
 
 on:
   push:
     tags: ["v*"]
-  # A manual run builds and attests the tarball and uploads it as a workflow artifact.
+  # A manual run builds the tarball and uploads it as a workflow artifact.
   workflow_dispatch:
 
 # Each job requests the permissions that it needs.
@@ -115,8 +115,11 @@ jobs:
           pnpm pack
           test "$(tar --list --file simdkit-*.tgz | grep --count '\.node$')" = 5
       # The attestation records that this workflow built the tarball from this commit. Verify the
-      # tarball with `gh attestation verify <file> --repo <owner>/<repo>`.
+      # tarball with `gh attestation verify <file> --repo <owner>/<repo>`. GitHub stores
+      # attestations only for public repositories and for private repositories that an
+      # organization owns, so the step runs only when the repository is public.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ !github.event.repository.private }}
         with:
           subject-path: packages/simdkit/simdkit-*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

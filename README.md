@@ -169,11 +169,13 @@ Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test
 ## Package
 
 The Package workflow builds the addon for Linux on x64 and arm64, with glibc and with musl, and
-for macOS on arm64. It tests each addon, packs all five into one npm tarball, and attests the
-tarball. A manual run uploads the tarball as a workflow artifact. A run for a `v*` tag also
-attaches the tarball to the tag's GitHub release. The workflow doesn't publish to a registry.
+for macOS on arm64. It tests each addon and packs all five into one npm tarball. A manual run
+uploads the tarball as a workflow artifact. A run for a `v*` tag also attaches the tarball to the
+tag's GitHub release. The workflow doesn't publish to a registry.
 
-Verify a downloaded tarball with `gh attestation verify <file> --repo <owner>/<repo>`.
+The workflow attests the tarball only when the repository is public, because GitHub rejects an
+attestation for a private repository that a user owns. Verify an attested tarball with
+`gh attestation verify <file> --repo <owner>/<repo>`.
 
 ## License
 
