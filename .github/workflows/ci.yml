@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Each job requests the permissions that it needs.
+permissions: {}
+
+# A new push to a pull request cancels the run for the earlier push. Each commit on main has its
+# own group, so every run on main finishes.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Format, lint, and test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The x64 runner tests the AVX2 kernels, and the arm64 runner tests the NEON kernels.
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read # checks out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # Only runs on main save a cache. A pull request restores main's cache and saves none.
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter simdkit build
+      - run: pnpm --filter simdkit typecheck
+      - run: pnpm --filter simdkit test
+
+  workflows:
+    name: Audit the workflows
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read # checks out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The job fails if zizmor reports a finding.
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          persona: auditor
+          advanced-security: false
