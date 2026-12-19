@@ -71,7 +71,9 @@ fn decode() -> Plan {
 proptest! {
     #[test]
     fn decode_matches_a_plain_loop(
-        count in 1usize..40,
+        // The plan reads a run in place when the run is long and aligned, and copies any other run to
+        // a register.
+        count in prop_oneof![1usize..40, 256usize..1600],
         before in 0usize..6,
         after in 0usize..6,
         records in 0usize..120,
@@ -99,6 +101,48 @@ proptest! {
                 "{found} != {expected}"
             );
         }
+    }
+
+    #[test]
+    fn windows_over_runs_match_a_plain_loop(
+        count in prop_oneof![1usize..40, 256usize..1300],
+        before in 0usize..4,
+        after in 0usize..4,
+        records in 0usize..12,
+        per in 1usize..700,
+        seed: u64,
+    ) {
+        let every = before + count * 2 + after;
+        let input: Vec<u8> = (0..every * records)
+            .map(|i| (seed.wrapping_mul(i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+            .collect();
+        let mut plan = plan(json!({
+            "source": {"from": "loadRuns", "dtype": "i16", "runs": {"every": 0, "at": 1, "count": 2}},
+            "steps": [],
+            "sink": {"to": "reduce", "per": 3, "reducers": [
+                {"reduce": "value", "kind": "min"},
+                {"reduce": "value", "kind": "max"},
+            ]},
+            "args": 4,
+            "inputs": [],
+            "masks": 0,
+        }));
+        let args = [every as f64, before as f64, count as f64, per as f64];
+        let shape = plan.shape(input.len(), &args).unwrap();
+        let mut outputs: Vec<Vec<u8>> = shape.outputs.iter().map(|len| vec![0; *len]).collect();
+        let mut slices: Vec<&mut [u8]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
+
+        plan.run(Io { input: Input::Bytes(&input), args: &args, inputs: &[], outputs: &mut slices }).unwrap();
+
+        let elements: Vec<i16> = input
+            .chunks_exact(every)
+            .flat_map(|record| record[before..][..count * 2].as_chunks::<2>().0)
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        let windows: Vec<&[i16]> = elements.chunks(per).collect();
+
+        prop_assert_eq!(values::<i16>(&outputs[0]), windows.iter().map(|w| *w.iter().min().unwrap()).collect::<Vec<_>>());
+        prop_assert_eq!(values::<i16>(&outputs[1]), windows.iter().map(|w| *w.iter().max().unwrap()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -627,5 +671,31 @@ fn clmul_fold_writes_16_bytes_for_each_window() {
     assert_eq!(
         plan.shape(48, &[24.0]),
         Err(RunError::PartialBlock { len: 24 })
+    );
+}
+
+#[test]
+fn a_shuffle_group_can_span_two_runs() {
+    // Each run has 257 two-byte elements, so the last 4-byte group of the first run ends in the
+    // second run.
+    let mut plan = plan(json!({
+        "source": {"from": "loadRuns", "dtype": "i16", "runs": {"every": 0, "at": 1, "count": 2}},
+        "steps": [{"op": "cast", "to": "u16"}, {"op": "shuffle", "order": [3, 2, 1, 0]}],
+        "sink": {"to": "store"},
+        "args": 3,
+        "inputs": [],
+        "masks": 0,
+    }));
+    let input: Vec<u16> = (0..514).collect();
+    let expected: Vec<u8> = bytes(&input)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|group| group.iter().rev().copied())
+        .collect();
+
+    assert_eq!(
+        run(&mut plan, bytes(&input), &[514.0, 0.0, 257.0], &[], 2),
+        expected
     );
 }

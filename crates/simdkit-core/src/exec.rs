@@ -13,7 +13,12 @@ use crate::plan::{Affine, Keep, Plan, Reducer, Runs, Sink, Source, Step, Value};
 /// The number of elements the interpreter moves through the steps at a time.
 pub(crate) const CHUNK: usize = 1024;
 
-// A clmulFold reducer takes whole 16-byte blocks from each chunk.
+/// The shortest run that the interpreter reads in place. The interpreter splits a run that it
+/// reads in place into chunks of its own, and its fixed work for each chunk takes longer than
+/// copying a short run's elements.
+const RUN_READ_IN_PLACE: usize = 256;
+
+// A clmulFold reducer folds whole 16-byte blocks from each chunk.
 const _: () = assert!(CHUNK.is_multiple_of(16));
 
 /// A buffer for one chunk of elements of any type. Its alignment suits every element type.
@@ -706,6 +711,60 @@ impl Plan {
         });
         let direct_load =
             direct && last_cast.is_none() && matches!(spec.source, Source::Load { .. });
+        let big_endian = match spec.source {
+            Source::Load { big_endian, .. } | Source::LoadRuns { big_endian, .. } => big_endian,
+        };
+        // The index of the first step that writes to the chunk. The steps listed here only read it.
+        let first_write = spec.steps.iter().position(|step| {
+            !matches!(
+                step,
+                Step::Compare { .. }
+                    | Step::Between { .. }
+                    | Step::IsNan { .. }
+                    | Step::MaskAnd { .. }
+                    | Step::MaskOr { .. }
+                    | Step::MaskNot { .. }
+            )
+        });
+        // The interpreter loads and stores a mask in whole bytes, so every chunk must start at a
+        // multiple of 8 elements. A shuffle step's group of elements must not span two chunks.
+        let any_chunk_length = !matches!(spec.sink, Sink::StoreMask { .. })
+            && spec
+                .steps
+                .iter()
+                .all(|step| !matches!(step, Step::LoadMask { .. } | Step::Shuffle { .. }));
+        // A clmulFold reducer folds whole 16-byte blocks from each chunk.
+        let folds = matches!(&spec.sink, Sink::Reduce { reducers, .. }
+            if reducers.iter().any(|reducer| matches!(reducer, Reducer::ClmulFold { .. })));
+        // When no step writes to a chunk before a cast, a reducer, or a mask store reads it, the
+        // steps read the chunk in place and the interpreter skips the copy to a register. The
+        // interpreter then splits each run into one or more chunks.
+        let in_place = match io.input {
+            Input::Bytes(bytes) => {
+                let aligned = |at: usize| (bytes.as_ptr() as usize + at).is_multiple_of(size);
+
+                !big_endian
+                    && !direct_load
+                    && match first_write {
+                        Some(index) => matches!(
+                            spec.steps[index],
+                            Step::Cast { .. } | Step::Scale { cast: Some(_), .. }
+                        ),
+                        None => matches!(spec.sink, Sink::Reduce { .. } | Sink::StoreMask { .. }),
+                    }
+                    && match sizes.source {
+                        Some(layout) => {
+                            any_chunk_length
+                                && layout.count >= RUN_READ_IN_PLACE
+                                && (!folds || layout.count.is_multiple_of(16))
+                                && layout.every.is_multiple_of(size)
+                                && aligned(layout.at)
+                        }
+                        None => aligned(0),
+                    }
+            }
+            Input::Output(_) => false,
+        };
         let mut reading = Cursor::default();
         let mut writing = Cursor::default();
         let mut written = 0;
@@ -722,18 +781,35 @@ impl Plan {
             _ => None,
         };
 
-        for at in (0..sizes.elements).step_by(CHUNK) {
+        let mut at = 0;
+
+        while at < sizes.elements {
+            let most = (sizes.elements - at).min(CHUNK);
+            // The chunk's bytes in the input, or `None` once a cast has moved the chunk to a register
+            // or to the output.
+            let mut source: Option<&[u8]> = None;
+
+            if let (true, Input::Bytes(bytes)) = (in_place, io.input) {
+                let (from, count) = match sizes.source {
+                    Some(layout) => reading.take(layout, size, most),
+                    None => (at * size, most),
+                };
+
+                source = Some(&bytes[from..][..count * size]);
+            }
+
             let chunk = Chunk {
                 args: io.args,
                 inputs: io.inputs,
                 at,
-                len: (sizes.elements - at).min(CHUNK),
+                len: source.map_or(most, |source| source.len() / size),
             };
             // The part of the output that contains this chunk, or `None` while the chunk is still in
             // the `stream` register.
             let mut home: Option<&mut [u8]> = None;
 
-            if direct_load {
+            if source.is_some() {
+            } else if direct_load {
                 let from = at * size..(at + chunk.len) * size;
 
                 match io.input {
@@ -791,9 +867,26 @@ impl Plan {
                 };
             }
 
-            let big_endian = match spec.source {
-                Source::Load { big_endian, .. } | Source::LoadRuns { big_endian, .. } => big_endian,
-            };
+            // Returns the chunk's elements for a step that only reads them.
+            macro_rules! read {
+                ($T:ty, $len:expr) => {
+                    match source {
+                        Some(bytes) => bytemuck::cast_slice::<u8, $T>(bytes),
+                        None => &*data!($T, $len),
+                    }
+                };
+            }
+
+            // Returns the chunk's elements for a cast or a reduce sink, which read a chunk from the
+            // input or from the `stream` register.
+            macro_rules! unmoved {
+                ($T:ty, $len:expr) => {
+                    match source {
+                        Some(bytes) => bytemuck::cast_slice::<u8, $T>(bytes),
+                        None => stream.get::<$T>($len),
+                    }
+                };
+            }
 
             if big_endian {
                 with_type!(source_dtype, T => kernels::swap_bytes::<T>(data!(T, chunk.len)));
@@ -813,7 +906,7 @@ impl Plan {
                                     Step::Scale { affine, keep, .. } => {
                                         with_float!(to, B => with_type!(dtype, A => {
                                             kernels::cast_scale::<A, B>(
-                                                stream.get(len),
+                                                unmoved!(A, len),
                                                 bytemuck::cast_slice_mut($to),
                                                 chunk.affine(affine),
                                                 chunk.keep::<A, B>(keep, masks),
@@ -822,7 +915,7 @@ impl Plan {
                                     }
                                     _ => with_type!(dtype, A => with_type!(to, B => {
                                         kernels::cast::<A, B>(
-                                            stream.get(len),
+                                            unmoved!(A, len),
                                             bytemuck::cast_slice_mut($to),
                                         );
                                     })),
@@ -840,6 +933,7 @@ impl Plan {
                             std::mem::swap(stream, cast);
                         }
 
+                        source = None;
                         dtype = to;
                     }
                     Step::Scale { affine, keep, .. } => with_type!(dtype, T => {
@@ -869,7 +963,7 @@ impl Plan {
                         kernels::shuffle(bytes!(len * dtype.size()), order);
                     }
                     Step::Compare { kind, value, mask } => with_type!(dtype, T => {
-                        let data = &*data!(T, len);
+                        let data = read!(T, len);
                         let mask = &mut masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(value, side_a), other => {
@@ -877,7 +971,7 @@ impl Plan {
                         });
                     }),
                     Step::Between { low, high, mask } => with_type!(dtype, T => {
-                        let data = &*data!(T, len);
+                        let data = read!(T, len);
                         let mask = &mut masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(low, side_a), low => {
@@ -887,7 +981,7 @@ impl Plan {
                         });
                     }),
                     Step::IsNan { mask } => with_type!(dtype, T => {
-                        kernels::is_nan::<T>(data!(T, len), &mut masks[usize::from(mask)][..len]);
+                        kernels::is_nan::<T>(read!(T, len), &mut masks[usize::from(mask)][..len]);
                     }),
                     Step::MaskAnd { a, b, mask } | Step::MaskOr { a, b, mask } => {
                         // `Plan::new` checked that `mask` is neither `a` nor `b`.
@@ -1017,7 +1111,7 @@ impl Plan {
                                 };
 
                                 with_type!(dtype, T => {
-                                    let data = &stream.get::<T>(len)[done..][..count * per];
+                                    let data = &unmoved!(T, len)[done..][..count * per];
                                     let mask = mask.map(|mask| {
                                         &masks[usize::from(mask)][done..][..count * per]
                                     });
@@ -1043,7 +1137,7 @@ impl Plan {
                         for (reducer, partial) in reducers.iter().zip(&mut windows.partial) {
                             match *reducer {
                                 Reducer::Value { kind, mask } => with_type!(dtype, T => {
-                                    let data = &stream.get::<T>(len)[done..][..count];
+                                    let data = &unmoved!(T, len)[done..][..count];
                                     let mask = mask.map(|mask| &masks[usize::from(mask)][done..][..count]);
                                     let so_far: T = bytemuck::pod_read_unaligned(&partial[..size]);
                                     let merged = kind.merge(so_far, kernels::reduce(data, kind, mask));
@@ -1051,7 +1145,7 @@ impl Plan {
                                     partial[..size].copy_from_slice(bytemuck::bytes_of(&merged));
                                 }),
                                 Reducer::ClmulFold { k } => {
-                                    clmul::fold(partial, &stream.0[done..][..count], k);
+                                    clmul::fold(partial, &unmoved!(u8, len)[done..][..count], k);
                                 }
                                 Reducer::Any { mask } => {
                                     let mask = &masks[usize::from(mask)][done..][..count];
@@ -1078,6 +1172,7 @@ impl Plan {
             }
 
             written += len;
+            at += chunk.len;
         }
 
         Ok(match (&spec.sink, &mut windows) {
