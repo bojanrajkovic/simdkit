@@ -1,5 +1,6 @@
 target/
 node_modules/
 *.node
-packages/simdkit/index.js
-packages/simdkit/index.d.ts
+packages/simdkit/native.js
+packages/simdkit/native.d.ts
+packages/simdkit/dist/

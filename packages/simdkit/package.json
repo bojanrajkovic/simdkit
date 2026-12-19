@@ -7,19 +7,29 @@
   "engines": {
     "node": ">=24"
   },
-  "main": "index.js",
-  "types": "index.d.ts",
+  "exports": {
+    "./plan": {
+      "types": "./dist/plan.d.ts",
+      "default": "./dist/plan.js"
+    }
+  },
   "files": [
-    "index.js",
-    "index.d.ts"
+    "dist",
+    "native.js",
+    "native.d.ts"
   ],
   "napi": {
     "binaryName": "simdkit"
   },
   "scripts": {
-    "build": "napi build --release --platform --esm --manifest-path ../../crates/simdkit-node/Cargo.toml --output-dir ."
+    "build": "pnpm build:native && tsc",
+    "build:native": "napi build --release --platform --esm --manifest-path ../../crates/simdkit-node/Cargo.toml --output-dir . --js native.js --dts native.d.ts",
+    "test": "node --test",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.12.0"
+    "@napi-rs/cli": "3.12.0",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
   }
 }

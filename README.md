@@ -3,6 +3,68 @@
 simdkit provides SIMD array primitives for JavaScript and TypeScript. The kernels are written in
 Rust, and Node calls them through Node-API. They read and write typed arrays without copying.
 
+## Use
+
+Build a plan once, then run it as often as you like. This plan decodes EDF samples: it reads a run
+of little-endian int16 from each record, scales the samples to float64, and replaces samples
+outside the valid range with NaN.
+
+```ts
+import { plan } from "simdkit/plan";
+
+const decode = plan()
+  .loadRuns("i16", { every: "recordBytes", at: "offset", count: "samplesPerRecord" })
+  .between("digitalMin", "digitalMax")
+  .as("valid")
+  .cast("f64")
+  .sub("digitalMin")
+  .mul("scale")
+  .add("physicalMin")
+  .select("valid", NaN)
+  .store();
+
+const signal = {
+  recordBytes: 6002,
+  offset: 0,
+  samplesPerRecord: 1500,
+  digitalMin: -32768,
+  digitalMax: 32767,
+  physicalMin: -655.36,
+  scale: 0.02,
+};
+
+try {
+  const samples = decode.run(bytes, signal);
+} catch (error) {
+  // `run` throws a RangeError when the layout doesn't fit in a record.
+  console.error(error);
+}
+```
+
+A string in a step is the name of a number that you pass to each run. TypeScript rejects a `run`
+call that omits one of those names. A number in a step is fixed in the plan. `input("name")` is the
+name of an array that you pass to each run. The array has one element for each element the plan
+reads.
+
+### Output
+
+`run` takes an optional output array as its third argument.
+
+- Without an output array, `run` allocates an array of the exact size and returns it.
+- With an output array, `run` writes to that array and returns the part it wrote. The array can be
+  longer than the run needs, so you can reuse one array for runs of different sizes.
+
+Pass an output array in a hot loop. On the EDF decode above, allocating the result takes longer
+than decoding it. A run into a reused array is about three times as fast as a run that allocates.
+
+An output can start at the same byte as the input when each element of the result takes no more
+bytes than an element of the input. `run` throws a `RangeError` for any other overlap between an
+output and an array it reads, and for an output that is too short. It throws a `TypeError` for an
+array backed by a `SharedArrayBuffer`.
+
+A plan with a `compact` step needs room for every element it reads, because the run checks the
+output's length before it knows how many elements the step keeps.
+
 ## Plans
 
 A plan describes one pass over an array: where the elements come from, the steps that change them,
@@ -33,7 +95,8 @@ created, and every run reuses that memory.
 
 - `crates/simdkit-core` contains the plan interpreter and the loops that its steps run.
 - `crates/simdkit-node` contains all the Node-API code.
-- `packages/simdkit` is the npm package. `napi build` writes the addon and its types there.
+- `packages/simdkit` is the npm package. It contains the TypeScript plan builder, and `napi build`
+  writes the addon there.
 
 ## Build and test
 
@@ -44,6 +107,7 @@ pnpm install
 cargo test
 cargo bench
 pnpm --filter simdkit build
+pnpm --filter simdkit test
 ```
 
 ## License
