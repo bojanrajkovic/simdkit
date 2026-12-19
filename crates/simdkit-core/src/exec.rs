@@ -1,0 +1,835 @@
+//! Runs a plan. The interpreter moves the stream through the steps one chunk at a time, so the
+//! elements that a step works on stay in the CPU's first-level cache.
+
+use std::fmt;
+
+use thiserror::Error;
+
+use crate::dtype::{DType, Element, with_type};
+use crate::kernels::{self, Splat};
+use crate::plan::{Plan, Reducer, Runs, Sink, Source, Step, Value};
+
+/// The number of elements the interpreter moves through the steps at a time.
+pub(crate) const CHUNK: usize = 1024;
+
+/// A buffer for one chunk of elements of any type. Its alignment suits every element type.
+#[repr(C, align(64))]
+struct Register([u8; CHUNK * 8]);
+
+impl Register {
+    fn new() -> Box<Self> {
+        Box::new(Self([0; CHUNK * 8]))
+    }
+
+    fn get<T: Element>(&self, len: usize) -> &[T] {
+        bytemuck::cast_slice(&self.0[..len * size_of::<T>()])
+    }
+
+    fn get_mut<T: Element>(&mut self, len: usize) -> &mut [T] {
+        bytemuck::cast_slice_mut(&mut self.0[..len * size_of::<T>()])
+    }
+}
+
+/// The memory that a plan works in. A plan allocates it once and reuses it for every run.
+pub(crate) struct Scratch {
+    /// The stream's current chunk.
+    stream: Box<Register>,
+    /// A cast writes its result here. The interpreter then swaps this register with `stream`.
+    cast: Box<Register>,
+    /// The side-input operands of the running step.
+    sides: [Box<Register>; 2],
+    /// Each mask has one byte for each element of the chunk.
+    masks: Vec<Vec<u8>>,
+}
+
+impl Scratch {
+    pub(crate) fn new(masks: u16) -> Self {
+        Self {
+            stream: Register::new(),
+            cast: Register::new(),
+            sides: [Register::new(), Register::new()],
+            masks: vec![vec![0; CHUNK]; usize::from(masks)],
+        }
+    }
+}
+
+impl fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scratch").finish_non_exhaustive()
+    }
+}
+
+/// Selects where a run reads its elements from.
+#[derive(Clone, Copy, Debug)]
+pub enum Input<'a> {
+    Bytes(&'a [u8]),
+    /// Reads from output 0, which the run then overwrites. Only a plan that loads and stores
+    /// whole arrays, and whose result elements are no larger than its input elements, can run
+    /// this way. The value is the input's length in bytes.
+    Output(usize),
+}
+
+/// The arrays one run of a plan works on.
+#[derive(Debug)]
+pub struct Io<'a, 'b> {
+    pub input: Input<'a>,
+    pub args: &'a [f64],
+    pub inputs: &'a [&'a [u8]],
+    pub outputs: &'b mut [&'a mut [u8]],
+}
+
+/// Reports why a run was rejected. A run checks every length before it reads or writes anything.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum RunError {
+    #[error("the plan takes {expected} arguments, but the run has {found}")]
+    Args { expected: usize, found: usize },
+    #[error("argument {index} is {value}, and must be a whole number from 0 to 2^53")]
+    Argument { index: u16, value: f64 },
+    #[error("a run of {count} elements at byte {at} doesn't fit in a record of {every} bytes")]
+    Layout {
+        every: usize,
+        at: usize,
+        count: usize,
+    },
+    #[error("the input has {len} bytes, which isn't a multiple of the element size {size}")]
+    PartialElement { len: usize, size: usize },
+    #[error("the input has {found} bytes, but the records need {needed}")]
+    InputTooShort { needed: usize, found: usize },
+    #[error("the plan takes {expected} side inputs, but the run has {found}")]
+    Inputs { expected: usize, found: usize },
+    #[error("side input {index} has {found} bytes, but the run needs {needed}")]
+    SideInputTooShort {
+        index: usize,
+        needed: usize,
+        found: usize,
+    },
+    #[error("the plan writes {expected} outputs, but the run has {found}")]
+    Outputs { expected: usize, found: usize },
+    #[error("output {index} has {found} bytes, but the run needs {needed}")]
+    OutputTooShort {
+        index: usize,
+        needed: usize,
+        found: usize,
+    },
+    #[error("the stream has {elements} elements, which isn't a multiple of the run length {count}")]
+    PartialRun { elements: usize, count: usize },
+    #[error(
+        "the stream has {bytes} bytes, which isn't a multiple of the shuffle group length {group}"
+    )]
+    PartialGroup { bytes: usize, group: usize },
+    #[error("a window of 0 elements can't be reduced")]
+    EmptyWindow,
+    #[error("the records of the run take more bytes than this machine can address")]
+    TooLarge,
+    #[error("this plan can't read from the array it writes to")]
+    InPlace,
+}
+
+/// The sizes of one run: how many elements the plan reads, and how many bytes each output needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub elements: usize,
+    pub outputs: Vec<usize>,
+}
+
+/// The values of the arguments that a [`Runs`] refers to.
+#[derive(Clone, Copy)]
+struct Layout {
+    every: usize,
+    at: usize,
+    count: usize,
+}
+
+/// The arguments that set a run's sizes, read and checked.
+struct Sizes {
+    /// The number of elements the source reads.
+    elements: usize,
+    source: Option<Layout>,
+    sink: Option<Layout>,
+    /// The window length of a reduce sink.
+    per: Option<usize>,
+}
+
+fn whole(args: &[f64], index: u16) -> Result<usize, RunError> {
+    let value = args[usize::from(index)];
+
+    if value >= 0.0 && value <= 2f64.powi(53) && value.fract() == 0.0 {
+        Ok(value as usize)
+    } else {
+        Err(RunError::Argument { index, value })
+    }
+}
+
+fn layout(args: &[f64], runs: Runs, size: usize) -> Result<Layout, RunError> {
+    let layout = Layout {
+        every: whole(args, runs.every)?,
+        at: whole(args, runs.at)?,
+        count: whole(args, runs.count)?,
+    };
+    let end = layout
+        .count
+        .checked_mul(size)
+        .and_then(|bytes| bytes.checked_add(layout.at));
+
+    match end {
+        Some(end) if end <= layout.every && layout.count > 0 => Ok(layout),
+        _ => Err(RunError::Layout {
+            every: layout.every,
+            at: layout.at,
+            count: layout.count,
+        }),
+    }
+}
+
+/// A position in a sequence of runs.
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    record: usize,
+    /// The number of elements already passed in this record's run.
+    element: usize,
+}
+
+impl Cursor {
+    /// Returns the byte position of the cursor and the number of elements left in its run, up to
+    /// `most`, then moves past them.
+    fn take(&mut self, layout: Layout, size: usize, most: usize) -> (usize, usize) {
+        let from = self.record * layout.every + layout.at + self.element * size;
+        let count = (layout.count - self.element).min(most);
+
+        self.element += count;
+
+        if self.element == layout.count {
+            *self = Cursor {
+                record: self.record + 1,
+                element: 0,
+            };
+        }
+
+        (from, count)
+    }
+}
+
+/// A step's second operand, read for one chunk.
+enum Operand<'a, T> {
+    Splat(T),
+    Slice(&'a [T]),
+}
+
+/// Runs `$body` with `$name` bound to the operand in the form the kernels take.
+macro_rules! with_operand {
+    ($operand:expr, $name:ident => $body:expr) => {
+        match $operand {
+            Operand::Splat(value) => {
+                let $name = Splat(value);
+                $body
+            }
+            Operand::Slice($name) => $body,
+        }
+    };
+}
+
+/// The parts of a run that every step reads.
+struct Chunk<'a> {
+    args: &'a [f64],
+    inputs: &'a [&'a [u8]],
+    /// The position of the chunk's first element in the stream.
+    at: usize,
+    len: usize,
+}
+
+impl Chunk<'_> {
+    /// Reads a step's operand. It copies a side input to `side`, so the kernel reads aligned
+    /// memory.
+    fn operand<'a, T: Element>(&self, value: Value, side: &'a mut Register) -> Operand<'a, T> {
+        match value {
+            Value::Arg(index) => Operand::Splat(T::from_f64(self.args[usize::from(index)])),
+            Value::Input(index) => {
+                let size = size_of::<T>();
+                let from = &self.inputs[usize::from(index)][self.at * size..][..self.len * size];
+
+                side.0[..from.len()].copy_from_slice(from);
+
+                Operand::Slice(side.get(self.len))
+            }
+        }
+    }
+}
+
+/// The state of a reduce sink between chunks.
+struct Windows {
+    per: Option<usize>,
+    /// The number of windows written.
+    written: usize,
+    /// The number of elements reduced in the current window.
+    filled: usize,
+    /// Each reducer's result so far for the current window, as the bytes of its value.
+    partial: Vec<[u8; 8]>,
+}
+
+fn start(reducer: Reducer, dtype: DType) -> [u8; 8] {
+    let mut bytes = [0; 8];
+
+    if let Reducer::Value { kind, .. } = reducer {
+        with_type!(dtype, T => {
+            bytes[..size_of::<T>()].copy_from_slice(bytemuck::bytes_of(&kind.start::<T>()));
+        });
+    }
+
+    bytes
+}
+
+impl Windows {
+    fn write(&mut self, reducers: &[Reducer], dtype: DType, outputs: &mut [&mut [u8]]) {
+        for ((reducer, partial), output) in reducers.iter().zip(&mut self.partial).zip(outputs) {
+            let size = match reducer {
+                Reducer::Value { .. } => dtype.size(),
+                Reducer::Any { .. } => 1,
+            };
+
+            output[self.written * size..][..size].copy_from_slice(&partial[..size]);
+            *partial = start(*reducer, dtype);
+        }
+
+        self.written += 1;
+        self.filled = 0;
+    }
+}
+
+impl Plan {
+    fn source_dtype(&self) -> DType {
+        match self.spec.source {
+            Source::Load { dtype, .. } | Source::LoadRuns { dtype, .. } => dtype,
+        }
+    }
+
+    fn sizes(&self, input_len: usize, args: &[f64]) -> Result<Sizes, RunError> {
+        let expected = usize::from(self.spec.args);
+
+        if args.len() != expected {
+            return Err(RunError::Args {
+                expected,
+                found: args.len(),
+            });
+        }
+
+        let (source, elements) = match self.spec.source {
+            Source::Load { dtype, .. } => {
+                let size = dtype.size();
+
+                if !input_len.is_multiple_of(size) {
+                    return Err(RunError::PartialElement {
+                        len: input_len,
+                        size,
+                    });
+                }
+
+                (None, input_len / size)
+            }
+            Source::LoadRuns {
+                dtype,
+                runs,
+                records,
+                ..
+            } => {
+                let layout = layout(args, runs, dtype.size())?;
+                let records = match records {
+                    None => input_len / layout.every,
+                    Some(index) => {
+                        let records = whole(args, index)?;
+                        let needed = records.checked_mul(layout.every);
+
+                        match needed {
+                            Some(needed) if needed <= input_len => records,
+                            _ => {
+                                return Err(RunError::InputTooShort {
+                                    needed: needed.unwrap_or(usize::MAX),
+                                    found: input_len,
+                                });
+                            }
+                        }
+                    }
+                };
+
+                (Some(layout), records * layout.count)
+            }
+        };
+        let (sink, per) = match self.spec.sink {
+            Sink::StoreRuns { runs, .. } => {
+                let layout = layout(args, runs, self.dtype.size())?;
+
+                // A compact step makes the stream's length depend on the data, so only a stream
+                // of known length is checked here.
+                if !self.compacts && !elements.is_multiple_of(layout.count) {
+                    return Err(RunError::PartialRun {
+                        elements,
+                        count: layout.count,
+                    });
+                }
+
+                // The last run ends before byte `records * every`. When that product fits in a
+                // `usize`, every byte offset that the run writes also fits.
+                if elements
+                    .div_ceil(layout.count)
+                    .checked_mul(layout.every)
+                    .is_none()
+                {
+                    return Err(RunError::TooLarge);
+                }
+
+                (Some(layout), None)
+            }
+            Sink::Reduce {
+                per: Some(index), ..
+            } => match whole(args, index)? {
+                0 => return Err(RunError::EmptyWindow),
+                per => (None, Some(per)),
+            },
+            _ => (None, None),
+        };
+
+        Ok(Sizes {
+            elements,
+            source,
+            sink,
+            per,
+        })
+    }
+
+    /// Returns the number of bytes that each output needs. A plan with a compact step may write
+    /// fewer.
+    fn needed(&self, sizes: &Sizes) -> impl Iterator<Item = usize> {
+        let elements = sizes.elements;
+        let windows = match sizes.per {
+            Some(per) => elements.div_ceil(per),
+            None => 1,
+        };
+        let dtype = self.dtype;
+        let sink = sizes.sink;
+
+        self.spec_outputs().map(move |output| match output {
+            SinkOutput::Elements => elements * dtype.size(),
+            SinkOutput::Records => match sink {
+                Some(layout) if elements > 0 => {
+                    // `sizes` checked that this doesn't overflow.
+                    (elements.div_ceil(layout.count) - 1) * layout.every
+                        + layout.at
+                        + layout.count * dtype.size()
+                }
+                _ => 0,
+            },
+            SinkOutput::Windows(size) => windows * size,
+            SinkOutput::Bits => elements.div_ceil(8),
+        })
+    }
+
+    fn spec_outputs(&self) -> impl Iterator<Item = SinkOutput> + '_ {
+        let reducers = match &self.spec.sink {
+            Sink::Reduce { reducers, .. } => reducers.as_slice(),
+            _ => &[],
+        };
+        let single = match self.spec.sink {
+            Sink::Store { .. } => Some(SinkOutput::Elements),
+            Sink::StoreRuns { .. } => Some(SinkOutput::Records),
+            Sink::StoreMask { .. } => Some(SinkOutput::Bits),
+            Sink::Reduce { .. } => None,
+        };
+
+        single
+            .into_iter()
+            .chain(reducers.iter().map(|reducer| match reducer {
+                Reducer::Value { .. } => SinkOutput::Windows(self.dtype.size()),
+                Reducer::Any { .. } => SinkOutput::Windows(1),
+            }))
+    }
+
+    /// Returns the sizes of a run over an input of `input_len` bytes with these arguments.
+    pub fn shape(&self, input_len: usize, args: &[f64]) -> Result<Shape, RunError> {
+        let sizes = self.sizes(input_len, args)?;
+
+        Ok(Shape {
+            elements: sizes.elements,
+            outputs: self.needed(&sizes).collect(),
+        })
+    }
+
+    /// Checks everything about a run that doesn't depend on the data.
+    fn check(&self, io: &Io, sizes: &Sizes) -> Result<(), RunError> {
+        let Io {
+            input,
+            inputs,
+            outputs,
+            ..
+        } = io;
+        let expected = self.spec.inputs.len();
+
+        if inputs.len() != expected {
+            return Err(RunError::Inputs {
+                expected,
+                found: inputs.len(),
+            });
+        }
+
+        // A mask input is the only side input that doesn't have one element for each stream
+        // element.
+        let mask_inputs = |index: usize| {
+            self.spec.steps.iter().any(
+                |step| matches!(step, Step::LoadMask { input, .. } if usize::from(*input) == index),
+            )
+        };
+
+        for (index, (input, dtype)) in inputs.iter().zip(&self.spec.inputs).enumerate() {
+            let needed = if mask_inputs(index) {
+                sizes.elements.div_ceil(8)
+            } else {
+                sizes.elements * dtype.size()
+            };
+
+            if input.len() < needed {
+                return Err(RunError::SideInputTooShort {
+                    index,
+                    needed,
+                    found: input.len(),
+                });
+            }
+        }
+
+        let expected = self.spec_outputs().count();
+
+        if outputs.len() != expected {
+            return Err(RunError::Outputs {
+                expected,
+                found: outputs.len(),
+            });
+        }
+
+        for (index, (output, needed)) in outputs.iter().zip(self.needed(sizes)).enumerate() {
+            if output.len() < needed {
+                return Err(RunError::OutputTooShort {
+                    index,
+                    needed,
+                    found: output.len(),
+                });
+            }
+        }
+
+        // The interpreter reads each chunk before it writes that chunk's results, so a run can
+        // overwrite its input when every write is at or behind the read position.
+        let in_place = matches!(self.spec.source, Source::Load { .. })
+            && matches!(self.spec.sink, Sink::Store { .. })
+            && self.dtype.size() <= self.source_dtype().size();
+
+        if let Input::Output(len) = *input {
+            if !in_place {
+                return Err(RunError::InPlace);
+            }
+
+            if outputs[0].len() < len {
+                return Err(RunError::OutputTooShort {
+                    index: 0,
+                    needed: len,
+                    found: outputs[0].len(),
+                });
+            }
+        }
+
+        let mut dtype = self.source_dtype();
+
+        for step in &self.spec.steps {
+            match step {
+                Step::Cast { to } => dtype = *to,
+                Step::Shuffle { order } => {
+                    let bytes = sizes.elements * dtype.size();
+
+                    if !bytes.is_multiple_of(order.len()) {
+                        return Err(RunError::PartialGroup {
+                            bytes,
+                            group: order.len(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs the plan and returns how many items it wrote to output 0. The items are elements for a
+    /// store sink, windows for a reduce sink, and mask bits for a mask store.
+    pub fn run(&mut self, io: Io) -> Result<usize, RunError> {
+        let input_len = match io.input {
+            Input::Bytes(bytes) => bytes.len(),
+            Input::Output(len) => len,
+        };
+        let sizes = self.sizes(input_len, io.args)?;
+
+        self.check(&io, &sizes)?;
+
+        let Self {
+            spec,
+            scratch,
+            dtype: last,
+            ..
+        } = self;
+        let Scratch {
+            stream,
+            cast,
+            sides: [side_a, side_b],
+            masks,
+        } = scratch;
+        let source_dtype = match spec.source {
+            Source::Load { dtype, .. } | Source::LoadRuns { dtype, .. } => dtype,
+        };
+        let size = source_dtype.size();
+        let mut reading = Cursor::default();
+        let mut writing = Cursor::default();
+        let mut written = 0;
+        let mut windows = match &spec.sink {
+            Sink::Reduce { reducers, .. } => Some(Windows {
+                per: sizes.per,
+                written: 0,
+                filled: 0,
+                partial: reducers
+                    .iter()
+                    .map(|reducer| start(*reducer, *last))
+                    .collect(),
+            }),
+            _ => None,
+        };
+
+        for at in (0..sizes.elements).step_by(CHUNK) {
+            let chunk = Chunk {
+                args: io.args,
+                inputs: io.inputs,
+                at,
+                len: (sizes.elements - at).min(CHUNK),
+            };
+            let input = match io.input {
+                Input::Bytes(bytes) => bytes,
+                Input::Output(len) => &io.outputs[0][..len],
+            };
+
+            match (sizes.source, &spec.source) {
+                (Some(layout), _) => {
+                    let mut filled = 0;
+
+                    while filled < chunk.len {
+                        let (from, count) = reading.take(layout, size, chunk.len - filled);
+
+                        stream.0[filled * size..][..count * size]
+                            .copy_from_slice(&input[from..][..count * size]);
+                        filled += count;
+                    }
+                }
+                (None, _) => {
+                    stream.0[..chunk.len * size]
+                        .copy_from_slice(&input[at * size..][..chunk.len * size]);
+                }
+            }
+
+            let big_endian = match spec.source {
+                Source::Load { big_endian, .. } | Source::LoadRuns { big_endian, .. } => big_endian,
+            };
+
+            if big_endian {
+                with_type!(source_dtype, T => kernels::swap_bytes::<T>(stream.get_mut(chunk.len)));
+            }
+
+            let mut dtype = source_dtype;
+            // The number of elements in the chunk, which a compact step lowers.
+            let mut len = chunk.len;
+
+            for step in &spec.steps {
+                match *step {
+                    Step::Cast { to } => {
+                        with_type!(dtype, A => with_type!(to, B => {
+                            kernels::cast::<A, B>(stream.get(len), cast.get_mut(len));
+                        }));
+                        std::mem::swap(stream, cast);
+                        dtype = to;
+                    }
+                    Step::Arith { kind, value } => with_type!(dtype, T => {
+                        let data = stream.get_mut::<T>(len);
+
+                        with_operand!(chunk.operand::<T>(value, side_a), other => {
+                            kernels::arith(data, kind, other);
+                        });
+                    }),
+                    Step::MulAdd { a, b } => with_type!(dtype, T => {
+                        let data = stream.get_mut::<T>(len);
+
+                        with_operand!(chunk.operand::<T>(a, side_a), a => {
+                            with_operand!(chunk.operand::<T>(b, side_b), b => {
+                                kernels::mul_add(data, a, b);
+                            })
+                        });
+                    }),
+                    Step::Shuffle { ref order } => {
+                        kernels::shuffle(&mut stream.0[..len * dtype.size()], order);
+                    }
+                    Step::Compare { kind, value, mask } => with_type!(dtype, T => {
+                        let data = stream.get::<T>(len);
+                        let mask = &mut masks[usize::from(mask)][..len];
+
+                        with_operand!(chunk.operand::<T>(value, side_a), other => {
+                            kernels::compare(data, kind, other, mask);
+                        });
+                    }),
+                    Step::Between { low, high, mask } => with_type!(dtype, T => {
+                        let data = stream.get::<T>(len);
+                        let mask = &mut masks[usize::from(mask)][..len];
+
+                        with_operand!(chunk.operand::<T>(low, side_a), low => {
+                            with_operand!(chunk.operand::<T>(high, side_b), high => {
+                                kernels::between(data, low, high, mask);
+                            })
+                        });
+                    }),
+                    Step::IsNan { mask } => with_type!(dtype, T => {
+                        kernels::is_nan::<T>(stream.get(len), &mut masks[usize::from(mask)][..len]);
+                    }),
+                    Step::MaskAnd { a, b, mask } | Step::MaskOr { a, b, mask } => {
+                        // `Plan::new` checked that `mask` is neither `a` nor `b`.
+                        let mut out = std::mem::take(&mut masks[usize::from(mask)]);
+                        let (a, b) = (&masks[usize::from(a)][..len], &masks[usize::from(b)][..len]);
+
+                        if matches!(step, Step::MaskAnd { .. }) {
+                            kernels::mask_and(a, b, &mut out[..len]);
+                        } else {
+                            kernels::mask_or(a, b, &mut out[..len]);
+                        }
+
+                        masks[usize::from(mask)] = out;
+                    }
+                    Step::MaskNot { a, mask } => {
+                        let mut out = std::mem::take(&mut masks[usize::from(mask)]);
+
+                        kernels::mask_not(&masks[usize::from(a)][..len], &mut out[..len]);
+                        masks[usize::from(mask)] = out;
+                    }
+                    Step::LoadMask { input, mask } => {
+                        // `at` is a multiple of 8, because every chunk before the last is full.
+                        let bits = &io.inputs[usize::from(input)][at / 8..][..len.div_ceil(8)];
+
+                        kernels::unpack_bits(bits, &mut masks[usize::from(mask)][..len]);
+                    }
+                    Step::Select { mask, otherwise } => with_type!(dtype, T => {
+                        let data = stream.get_mut::<T>(len);
+                        let mask = &masks[usize::from(mask)][..len];
+
+                        with_operand!(chunk.operand::<T>(otherwise, side_a), otherwise => {
+                            kernels::select(data, mask, otherwise);
+                        });
+                    }),
+                    Step::Compact { mask } => with_type!(dtype, T => {
+                        len = kernels::compact::<T>(
+                            stream.get_mut(len),
+                            &masks[usize::from(mask)][..len],
+                        );
+                    }),
+                }
+            }
+
+            let size = dtype.size();
+
+            match spec.sink {
+                Sink::Store { big_endian } | Sink::StoreRuns { big_endian, .. } if big_endian => {
+                    with_type!(dtype, T => kernels::swap_bytes::<T>(stream.get_mut(len)));
+                }
+                _ => {}
+            }
+
+            match spec.sink {
+                Sink::Store { .. } => {
+                    io.outputs[0][written * size..][..len * size]
+                        .copy_from_slice(&stream.0[..len * size]);
+                }
+                Sink::StoreRuns { .. } => {
+                    let layout = sizes.sink.expect("a StoreRuns sink has a layout");
+                    let mut stored = 0;
+
+                    while stored < len {
+                        let (to, count) = writing.take(layout, size, len - stored);
+                        // A plan with a compact step can end partway through a run, so the
+                        // output's length is checked again here.
+                        let Some(run) = io.outputs[0].get_mut(to..to + count * size) else {
+                            return Err(RunError::OutputTooShort {
+                                index: 0,
+                                needed: to + count * size,
+                                found: io.outputs[0].len(),
+                            });
+                        };
+
+                        run.copy_from_slice(&stream.0[stored * size..][..count * size]);
+                        stored += count;
+                    }
+                }
+                Sink::Reduce { ref reducers, .. } => {
+                    let windows = windows.as_mut().expect("a Reduce sink has windows");
+                    let mut done = 0;
+
+                    while done < len {
+                        let count = match windows.per {
+                            Some(per) => (per - windows.filled).min(len - done),
+                            None => len - done,
+                        };
+
+                        for (reducer, partial) in reducers.iter().zip(&mut windows.partial) {
+                            match *reducer {
+                                Reducer::Value { kind, mask } => with_type!(dtype, T => {
+                                    let data = &stream.get::<T>(len)[done..][..count];
+                                    let mask = mask.map(|mask| &masks[usize::from(mask)][done..][..count]);
+                                    let so_far: T = bytemuck::pod_read_unaligned(&partial[..size]);
+                                    let merged = kind.merge(so_far, kernels::reduce(data, kind, mask));
+
+                                    partial[..size].copy_from_slice(bytemuck::bytes_of(&merged));
+                                }),
+                                Reducer::Any { mask } => {
+                                    let mask = &masks[usize::from(mask)][done..][..count];
+
+                                    partial[0] |= u8::from(kernels::any(mask));
+                                }
+                            }
+                        }
+
+                        done += count;
+                        windows.filled += count;
+
+                        if windows.per == Some(windows.filled) {
+                            windows.write(reducers, dtype, io.outputs);
+                        }
+                    }
+                }
+                Sink::StoreMask { mask } => {
+                    kernels::pack_bits(
+                        &masks[usize::from(mask)][..len],
+                        &mut io.outputs[0][at / 8..],
+                    );
+                }
+            }
+
+            written += len;
+        }
+
+        Ok(match (&spec.sink, &mut windows) {
+            (Sink::Reduce { reducers, .. }, Some(windows)) => {
+                // Without a window length the whole stream is one window, even when the stream is
+                // empty. With a window length, the last window can be short.
+                if windows.per.is_none() || windows.filled > 0 {
+                    windows.write(reducers, *last, io.outputs);
+                }
+
+                windows.written
+            }
+            _ => written,
+        })
+    }
+}
+
+/// The kind of output that a sink writes. `Windows` stores the size in bytes of one reducer result.
+enum SinkOutput {
+    Elements,
+    Records,
+    Windows(usize),
+    Bits,
+}

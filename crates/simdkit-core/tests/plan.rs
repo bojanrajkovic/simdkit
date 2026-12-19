@@ -1,0 +1,372 @@
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use simdkit_core::{Input, Io, Plan, PlanError, RunError, Shape};
+
+fn plan(spec: Value) -> Plan {
+    Plan::new(serde_json::from_value(spec).expect("the spec parses")).expect("the spec is valid")
+}
+
+/// Runs a plan that writes one output, and returns the bytes it wrote: `size` bytes for each
+/// element the run reports.
+fn run(plan: &mut Plan, input: &[u8], args: &[f64], inputs: &[&[u8]], size: usize) -> Vec<u8> {
+    let Shape { outputs, .. } = plan.shape(input.len(), args).expect("the run has a shape");
+    let mut output = vec![0; outputs[0]];
+    let written = plan
+        .run(Io {
+            input: Input::Bytes(input),
+            args,
+            inputs,
+            outputs: &mut [&mut output],
+        })
+        .expect("the run succeeds");
+
+    output.truncate(written.saturating_mul(size));
+    output
+}
+
+fn bytes<T: bytemuck::Pod>(values: &[T]) -> &[u8] {
+    bytemuck::cast_slice(values)
+}
+
+fn values<T: bytemuck::Pod>(bytes: &[u8]) -> Vec<T> {
+    bytes
+        .chunks_exact(size_of::<T>())
+        .map(bytemuck::pod_read_unaligned)
+        .collect()
+}
+
+/// Returns a plan that reads one run of int16 from each record, scales it to float64, and replaces
+/// values outside a range with NaN. The plan's arguments are, in order: every, at, count, low,
+/// high, scale, offset, and NaN.
+fn decode() -> Plan {
+    plan(json!({
+        "source": {"from": "loadRuns", "dtype": "i16", "runs": {"every": 0, "at": 1, "count": 2}},
+        "steps": [
+            {"op": "between", "low": {"arg": 3}, "high": {"arg": 4}, "mask": 0},
+            {"op": "cast", "to": "f64"},
+            {"op": "mulAdd", "a": {"arg": 5}, "b": {"arg": 6}},
+            {"op": "select", "mask": 0, "otherwise": {"arg": 7}},
+        ],
+        "sink": {"to": "store"},
+        "args": 8,
+        "inputs": [],
+        "masks": 1,
+    }))
+}
+
+proptest! {
+    #[test]
+    fn decode_matches_a_plain_loop(
+        count in 1usize..40,
+        before in 0usize..6,
+        after in 0usize..6,
+        records in 0usize..120,
+        seed: u64,
+    ) {
+        let every = before + count * 2 + after;
+        let record: Vec<u8> = (0..every * records)
+            .map(|i| (seed.wrapping_mul(i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+            .collect();
+        let (low, high, scale, offset) = (-20000.0, 20000.0, 0.25, 3.5);
+        let args = [every as f64, before as f64, count as f64, low, high, scale, offset, f64::NAN];
+        let expected: Vec<f64> = record
+            .chunks_exact(every)
+            .flat_map(|record| record[before..][..count * 2].as_chunks::<2>().0)
+            .map(|pair| f64::from(i16::from_le_bytes(*pair)))
+            .map(|x| if (low..=high).contains(&x) { x.mul_add(scale, offset) } else { f64::NAN })
+            .collect();
+        let found: Vec<f64> = values(&run(&mut decode(), &record, &args, &[], 8));
+
+        prop_assert_eq!(found.len(), expected.len());
+
+        for (found, expected) in found.iter().zip(&expected) {
+            prop_assert!(
+                found.to_bits() == expected.to_bits() || (found - expected).abs() <= 1e-9,
+                "{found} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_match_chunks(data in prop::collection::vec(-1000i32..1000, 0..3000), per in 1usize..1500) {
+        let mut plan = plan(json!({
+            "source": {"from": "load", "dtype": "i32"},
+            "steps": [{"op": "compare", "kind": "gt", "value": {"arg": 1}, "mask": 0}],
+            "sink": {"to": "reduce", "per": 0, "reducers": [
+                {"reduce": "value", "kind": "min"},
+                {"reduce": "value", "kind": "max"},
+                {"reduce": "value", "kind": "sum", "mask": 0},
+                {"reduce": "any", "mask": 0},
+            ]},
+            "args": 2,
+            "inputs": [],
+            "masks": 1,
+        }));
+        let args = [per as f64, 500.0];
+        let shape = plan.shape(data.len() * 4, &args).unwrap();
+        let mut outputs: Vec<Vec<u8>> = shape.outputs.iter().map(|len| vec![0; *len]).collect();
+        let [min, max, sum, any] = outputs.as_mut_slice() else { unreachable!() };
+        let windows = plan
+            .run(Io {
+                input: Input::Bytes(bytes(&data)),
+                args: &args,
+                inputs: &[],
+                outputs: &mut [min, max, sum, any],
+            })
+            .unwrap();
+        let chunks: Vec<&[i32]> = data.chunks(per).collect();
+
+        prop_assert_eq!(windows, chunks.len());
+        prop_assert_eq!(values::<i32>(&outputs[0]), chunks.iter().map(|c| *c.iter().min().unwrap()).collect::<Vec<_>>());
+        prop_assert_eq!(values::<i32>(&outputs[1]), chunks.iter().map(|c| *c.iter().max().unwrap()).collect::<Vec<_>>());
+        prop_assert_eq!(
+            values::<i32>(&outputs[2]),
+            chunks.iter().map(|c| c.iter().filter(|x| **x > 500).sum()).collect::<Vec<i32>>()
+        );
+        prop_assert_eq!(&outputs[3], &chunks.iter().map(|c| u8::from(c.iter().any(|x| *x > 500))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn compact_keeps_the_masked_elements(data in prop::collection::vec(any::<f32>(), 0..3000)) {
+        let mut plan = plan(json!({
+            "source": {"from": "load", "dtype": "f32"},
+            "steps": [
+                {"op": "isNan", "mask": 0},
+                {"op": "maskNot", "a": 0, "mask": 1},
+                {"op": "compact", "mask": 1},
+            ],
+            "sink": {"to": "store"},
+            "args": 0,
+            "inputs": [],
+            "masks": 2,
+        }));
+        let expected: Vec<f32> = data.iter().copied().filter(|x| !x.is_nan()).collect();
+
+        prop_assert_eq!(values::<f32>(&run(&mut plan, bytes(&data), &[], &[], 4)), expected);
+    }
+
+    #[test]
+    fn a_stored_mask_loads_back(data in prop::collection::vec(any::<u16>(), 0..3000)) {
+        let mut store = plan(json!({
+            "source": {"from": "load", "dtype": "u16"},
+            "steps": [{"op": "compare", "kind": "lt", "value": {"arg": 0}, "mask": 0}],
+            "sink": {"to": "storeMask", "mask": 0},
+            "args": 1,
+            "inputs": [],
+            "masks": 1,
+        }));
+        let mut load = plan(json!({
+            "source": {"from": "load", "dtype": "u16"},
+            "steps": [
+                {"op": "loadMask", "input": 0, "mask": 0},
+                {"op": "select", "mask": 0, "otherwise": {"arg": 0}},
+            ],
+            "sink": {"to": "store"},
+            "args": 1,
+            "inputs": ["u8"],
+            "masks": 1,
+        }));
+        let shape = store.shape(data.len() * 2, &[9000.0]).unwrap();
+        let mut bits = vec![0; shape.outputs[0]];
+
+        store
+            .run(Io { input: Input::Bytes(bytes(&data)), args: &[9000.0], inputs: &[], outputs: &mut [&mut bits] })
+            .unwrap();
+
+        let expected: Vec<u16> = data.iter().map(|x| if *x < 9000 { *x } else { 7 }).collect();
+
+        prop_assert_eq!(values::<u16>(&run(&mut load, bytes(&data), &[7.0], &[&bits], 2)), expected);
+    }
+
+    #[test]
+    fn stored_runs_load_back(count in 1usize..30, at in 0usize..5, pad in 0usize..5, records in 0usize..150) {
+        let data: Vec<f64> = (0..count * records).map(|i| i as f64 * 1.5).collect();
+        let args = [(at + count * 8 + pad) as f64, at as f64, count as f64];
+        let runs = json!({"every": 0, "at": 1, "count": 2});
+        let mut store = plan(json!({
+            "source": {"from": "load", "dtype": "f64"},
+            "steps": [],
+            "sink": {"to": "storeRuns", "bigEndian": true, "runs": runs},
+            "args": 3,
+            "inputs": [],
+            "masks": 0,
+        }));
+        let mut load = plan(json!({
+            "source": {"from": "loadRuns", "dtype": "f64", "bigEndian": true, "runs": runs},
+            "steps": [],
+            "sink": {"to": "store"},
+            "args": 3,
+            "inputs": [],
+            "masks": 0,
+        }));
+        // The output ends with the last run, so pad it to a whole record before loading it back.
+        let mut stored = run(&mut store, bytes(&data), &args, &[], usize::MAX);
+
+        stored.resize((at + count * 8 + pad) * records, 0xAA);
+
+        if let Some(first) = data.first() {
+            prop_assert_eq!(&stored[at..at + 8], &first.to_be_bytes());
+        }
+
+        prop_assert_eq!(values::<f64>(&run(&mut load, &stored, &args, &[], 8)), data);
+    }
+}
+
+#[test]
+fn side_inputs_are_read_one_element_for_each_stream_element() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "f32"},
+        "steps": [{"op": "arith", "kind": "mul", "value": {"input": 0}}],
+        "sink": {"to": "reduce", "reducers": [{"reduce": "value", "kind": "sum"}]},
+        "args": 0,
+        "inputs": ["f32"],
+        "masks": 0,
+    }));
+    let a: Vec<f32> = (0..2500).map(|i| (i % 7) as f32).collect();
+    let b: Vec<f32> = (0..2500).map(|i| (i % 5) as f32).collect();
+    let dot: f32 = a.iter().zip(&b).map(|(a, b)| a * b).sum();
+
+    assert_eq!(
+        values::<f32>(&run(&mut plan, bytes(&a), &[], &[bytes(&b)], 4)),
+        [dot]
+    );
+}
+
+#[test]
+fn a_narrowing_cast_runs_in_place() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "f64"},
+        "steps": [{"op": "cast", "to": "f32"}],
+        "sink": {"to": "store"},
+        "args": 0,
+        "inputs": [],
+        "masks": 0,
+    }));
+    let data: Vec<f64> = (0..3000).map(f64::from).collect();
+    let mut buffer = bytes(&data).to_vec();
+    let written = plan
+        .run(Io {
+            input: Input::Output(buffer.len()),
+            args: &[],
+            inputs: &[],
+            outputs: &mut [&mut buffer],
+        })
+        .unwrap();
+
+    assert_eq!(written, 3000);
+    assert_eq!(
+        values::<f32>(&buffer[..3000 * 4]),
+        data.iter().map(|x| *x as f32).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_widening_cast_cannot_run_in_place() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "i16"},
+        "steps": [{"op": "cast", "to": "f64"}],
+        "sink": {"to": "store"},
+        "args": 0,
+        "inputs": [],
+        "masks": 0,
+    }));
+    let mut buffer = vec![0; 64];
+    let result = plan.run(Io {
+        input: Input::Output(buffer.len()),
+        args: &[],
+        inputs: &[],
+        outputs: &mut [&mut buffer],
+    });
+
+    assert_eq!(
+        result,
+        Err(RunError::OutputTooShort {
+            index: 0,
+            needed: 256,
+            found: 64
+        })
+    );
+}
+
+#[test]
+fn a_run_is_rejected_before_it_writes() {
+    let mut plan = decode();
+    let record = [0u8; 40];
+    let mut output = [0u8; 8];
+    let mut run = |args: &[f64], output: &mut [u8]| {
+        plan.run(Io {
+            input: Input::Bytes(&record),
+            args,
+            inputs: &[],
+            outputs: &mut [output],
+        })
+    };
+
+    assert_eq!(
+        run(&[10.0], &mut output),
+        Err(RunError::Args {
+            expected: 8,
+            found: 1
+        })
+    );
+    assert_eq!(
+        run(&[10.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut output),
+        Err(RunError::Layout {
+            every: 10,
+            at: 4,
+            count: 4
+        })
+    );
+    assert_eq!(
+        run(&[10.5, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut output),
+        Err(RunError::Argument {
+            index: 0,
+            value: 10.5
+        })
+    );
+    assert_eq!(
+        run(&[10.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut output),
+        Err(RunError::OutputTooShort {
+            index: 0,
+            needed: 128,
+            found: 8
+        })
+    );
+}
+
+#[test]
+fn a_side_input_cannot_be_both_mask_bits_and_elements() {
+    let spec = json!({
+        "source": {"from": "load", "dtype": "u8"},
+        "steps": [
+            {"op": "loadMask", "input": 0, "mask": 0},
+            {"op": "arith", "kind": "add", "value": {"input": 0}},
+        ],
+        "sink": {"to": "store"},
+        "args": 0,
+        "inputs": ["u8"],
+        "masks": 1,
+    });
+
+    assert_eq!(
+        Plan::new(serde_json::from_value(spec).unwrap()).unwrap_err(),
+        PlanError::InputUse { step: 1, index: 0 }
+    );
+}
+
+#[test]
+fn records_too_large_to_address_are_rejected() {
+    let plan = plan(json!({
+        "source": {"from": "load", "dtype": "u8"},
+        "steps": [],
+        "sink": {"to": "storeRuns", "runs": {"every": 0, "at": 1, "count": 2}},
+        "args": 3,
+        "inputs": [],
+        "masks": 0,
+    }));
+
+    assert_eq!(
+        plan.shape(2049, &[2f64.powi(53), 0.0, 1.0]),
+        Err(RunError::TooLarge)
+    );
+}

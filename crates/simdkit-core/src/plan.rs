@@ -1,0 +1,489 @@
+//! A plan describes where elements come from, the steps that transform them, and where the results
+//! go.
+//!
+//! An untrusted caller supplies a [`Spec`] as data. [`Plan::new`] checks it once, so the
+//! interpreter can run it without checking again.
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::dtype::DType;
+use crate::exec::Scratch;
+use crate::kernels::{Arith, Compare, Reduce};
+
+/// Selects the second operand of a step: a number passed to each run, or a side-input array with
+/// one element for each element of the stream.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Value {
+    /// The index of a run argument.
+    Arg(u16),
+    /// The index of a side input.
+    Input(u16),
+}
+
+/// Locates runs of elements in fixed-size records. Each field is the index of an argument to
+/// [`Plan::run`]. In record `r`, the run is `count` elements starting at byte `r * every + at`.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Runs {
+    /// The size of a record in bytes.
+    pub every: u16,
+    /// The byte offset of the run within each record.
+    pub at: u16,
+    /// The number of elements in each run.
+    pub count: u16,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    tag = "from",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Source {
+    /// Reads the whole input as elements of `dtype`.
+    Load {
+        dtype: DType,
+        #[serde(default)]
+        big_endian: bool,
+    },
+    /// Reads one run of elements from each record of the input.
+    LoadRuns {
+        dtype: DType,
+        #[serde(default)]
+        big_endian: bool,
+        runs: Runs,
+        /// The index of the argument that sets the number of records. Without it, the plan reads
+        /// every whole record in the input.
+        records: Option<u16>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Step {
+    /// Converts each element to `to`.
+    Cast {
+        to: DType,
+    },
+    Arith {
+        kind: Arith,
+        value: Value,
+    },
+    /// Replaces each element `x` with `x * a + b`.
+    MulAdd {
+        a: Value,
+        b: Value,
+    },
+    /// Rearranges the bytes within each group of `order.len()` bytes.
+    Shuffle {
+        order: Vec<u8>,
+    },
+    /// Sets mask `mask` where `x kind value` is true.
+    Compare {
+        kind: Compare,
+        value: Value,
+        mask: u16,
+    },
+    /// Sets mask `mask` where `low <= x <= high`.
+    Between {
+        low: Value,
+        high: Value,
+        mask: u16,
+    },
+    /// Sets mask `mask` where the element is NaN.
+    IsNan {
+        mask: u16,
+    },
+    MaskAnd {
+        a: u16,
+        b: u16,
+        mask: u16,
+    },
+    MaskOr {
+        a: u16,
+        b: u16,
+        mask: u16,
+    },
+    MaskNot {
+        a: u16,
+        mask: u16,
+    },
+    /// Sets mask `mask` from a side input of packed bits, lowest bit first.
+    LoadMask {
+        input: u16,
+        mask: u16,
+    },
+    /// Keeps the elements where `mask` is set, and replaces the others with `otherwise`.
+    Select {
+        mask: u16,
+        otherwise: Value,
+    },
+    /// Drops the elements where `mask` isn't set. Later steps process only the kept elements.
+    Compact {
+        mask: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(
+    tag = "reduce",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Reducer {
+    /// Reduces the elements. With `mask`, it reduces only the elements where `mask` is set.
+    Value { kind: Reduce, mask: Option<u16> },
+    /// Writes 1 when `mask` is set for any element, and 0 otherwise.
+    Any { mask: u16 },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "to", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Sink {
+    /// Writes the elements to output 0.
+    Store {
+        #[serde(default)]
+        big_endian: bool,
+    },
+    /// Writes the elements to output 0 as one run in each record, and leaves the record's other
+    /// bytes as they are.
+    StoreRuns {
+        #[serde(default)]
+        big_endian: bool,
+        runs: Runs,
+    },
+    /// Writes one value for each window to each reducer's output. `per` is the index of the
+    /// argument that sets the window's length in elements. Without it, the whole stream is one
+    /// window.
+    Reduce {
+        per: Option<u16>,
+        reducers: Vec<Reducer>,
+    },
+    /// Writes `mask` to output 0 as packed bits, lowest bit first.
+    StoreMask { mask: u16 },
+}
+
+/// Describes a plan as data.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Spec {
+    pub source: Source,
+    pub steps: Vec<Step>,
+    pub sink: Sink,
+    /// The number of arguments each run takes.
+    pub args: u16,
+    /// The element type of each side input. A side input of packed mask bits is `u8`.
+    pub inputs: Vec<DType>,
+    /// The number of masks the steps use.
+    pub masks: u16,
+}
+
+/// Reports why [`Plan::new`] rejected a [`Spec`]. `step` counts from 0, and the sink counts as
+/// the step after the last one.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum PlanError {
+    #[error("step {step} uses argument {index}, but the plan takes {count}")]
+    UnknownArg { step: usize, index: u16, count: u16 },
+    #[error("step {step} uses side input {index}, but the plan takes {count}")]
+    UnknownInput {
+        step: usize,
+        index: u16,
+        count: usize,
+    },
+    #[error("step {step} uses side input {index} as {wanted:?}, but its element type is {found:?}")]
+    InputType {
+        step: usize,
+        index: u16,
+        wanted: DType,
+        found: DType,
+    },
+    #[error("step {step} uses side input {index} as mask bits and as elements")]
+    InputUse { step: usize, index: u16 },
+    #[error("step {step} uses mask {mask}, which no earlier step sets")]
+    UnsetMask { step: usize, mask: u16 },
+    #[error("step {step} sets mask {mask}, which is already set or out of range")]
+    MaskTaken { step: usize, mask: u16 },
+    #[error("step {step} follows a compact step, but it needs one element for each input element")]
+    AfterCompact { step: usize },
+    #[error(
+        "step {step} shuffles groups of {len} bytes: the group length must be a power of two from 1 to 16 and a multiple of the element size, and each index must be less than the group length"
+    )]
+    Shuffle { step: usize, len: usize },
+    #[error("a reduce sink needs at least one reducer")]
+    NoReducers,
+}
+
+/// The kind of data a plan writes to one output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// Elements of this type.
+    Elements(DType),
+    /// Records that the caller supplies and the plan writes runs into.
+    Records,
+    /// Packed mask bits.
+    Bits,
+}
+
+/// A checked [`Spec`], with the memory it runs in.
+#[derive(Debug)]
+pub struct Plan {
+    pub(crate) spec: Spec,
+    /// The element type after the last step.
+    pub(crate) dtype: DType,
+    pub(crate) compacts: bool,
+    pub(crate) scratch: Scratch,
+    outputs: Vec<Output>,
+}
+
+struct Checker<'a> {
+    spec: &'a Spec,
+    step: usize,
+    dtype: DType,
+    set: Vec<bool>,
+    compacted: bool,
+    /// How the steps so far use each side input: as packed mask bits, or as elements.
+    bits: Vec<Option<bool>>,
+}
+
+impl Checker<'_> {
+    fn arg(&self, index: u16) -> Result<(), PlanError> {
+        if index < self.spec.args {
+            Ok(())
+        } else {
+            Err(PlanError::UnknownArg {
+                step: self.step,
+                index,
+                count: self.spec.args,
+            })
+        }
+    }
+
+    fn runs(&self, runs: Runs) -> Result<(), PlanError> {
+        self.arg(runs.every)?;
+        self.arg(runs.at)?;
+        self.arg(runs.count)
+    }
+
+    fn input(&mut self, index: u16, wanted: DType, bits: bool) -> Result<(), PlanError> {
+        // A step reads a side input at the stream's position. After a compact step, the stream's
+        // position no longer matches the side input's.
+        self.aligned()?;
+
+        match self.spec.inputs.get(usize::from(index)) {
+            None => Err(PlanError::UnknownInput {
+                step: self.step,
+                index,
+                count: self.spec.inputs.len(),
+            }),
+            Some(&found) if found != wanted => Err(PlanError::InputType {
+                step: self.step,
+                index,
+                wanted,
+                found,
+            }),
+            // Bits and elements need different lengths of the same array, so one side input
+            // can't be both.
+            Some(_) => match self.bits[usize::from(index)].replace(bits) {
+                Some(before) if before != bits => Err(PlanError::InputUse {
+                    step: self.step,
+                    index,
+                }),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    fn value(&mut self, value: Value) -> Result<(), PlanError> {
+        match value {
+            Value::Arg(index) => self.arg(index),
+            Value::Input(index) => self.input(index, self.dtype, false),
+        }
+    }
+
+    fn aligned(&self) -> Result<(), PlanError> {
+        if self.compacted {
+            Err(PlanError::AfterCompact { step: self.step })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mask(&self, mask: u16) -> Result<(), PlanError> {
+        // A mask has one byte for each input element, so it stops matching the stream after a
+        // compact step.
+        self.aligned()?;
+
+        if self.set.get(usize::from(mask)) == Some(&true) {
+            Ok(())
+        } else {
+            Err(PlanError::UnsetMask {
+                step: self.step,
+                mask,
+            })
+        }
+    }
+
+    // A step never writes a mask that an earlier step set, so the interpreter can borrow a
+    // step's operand masks while it writes the result.
+    fn set(&mut self, mask: u16) -> Result<(), PlanError> {
+        self.aligned()?;
+
+        match self.set.get_mut(usize::from(mask)) {
+            Some(set @ false) => {
+                *set = true;
+                Ok(())
+            }
+            _ => Err(PlanError::MaskTaken {
+                step: self.step,
+                mask,
+            }),
+        }
+    }
+
+    fn step(&mut self, step: &Step) -> Result<(), PlanError> {
+        match *step {
+            Step::Cast { to } => self.dtype = to,
+            Step::Arith { value, .. } => self.value(value)?,
+            Step::MulAdd { a, b } => {
+                self.value(a)?;
+                self.value(b)?;
+            }
+            Step::Shuffle { ref order } => {
+                let len = order.len();
+                let fits = (1..=16).contains(&len)
+                    && len.is_power_of_two()
+                    && len.is_multiple_of(self.dtype.size())
+                    && order.iter().all(|&index| usize::from(index) < len);
+
+                // A group must not span two chunks. After a compact step a chunk can have any
+                // length, so a shuffle can't follow a compact step.
+                if !fits || self.compacted {
+                    return Err(PlanError::Shuffle {
+                        step: self.step,
+                        len,
+                    });
+                }
+            }
+            Step::Compare { value, mask, .. } => {
+                self.value(value)?;
+                self.set(mask)?;
+            }
+            Step::Between { low, high, mask } => {
+                self.value(low)?;
+                self.value(high)?;
+                self.set(mask)?;
+            }
+            Step::IsNan { mask } => self.set(mask)?,
+            Step::MaskAnd { a, b, mask } | Step::MaskOr { a, b, mask } => {
+                self.mask(a)?;
+                self.mask(b)?;
+                self.set(mask)?;
+            }
+            Step::MaskNot { a, mask } => {
+                self.mask(a)?;
+                self.set(mask)?;
+            }
+            Step::LoadMask { input, mask } => {
+                self.input(input, DType::U8, true)?;
+                self.set(mask)?;
+            }
+            Step::Select { mask, otherwise } => {
+                self.mask(mask)?;
+                self.value(otherwise)?;
+            }
+            Step::Compact { mask } => {
+                self.mask(mask)?;
+                self.compacted = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn sink(&self) -> Result<Vec<Output>, PlanError> {
+        match self.spec.sink {
+            Sink::Store { .. } => Ok(vec![Output::Elements(self.dtype)]),
+            Sink::StoreRuns { runs, .. } => {
+                self.runs(runs)?;
+                Ok(vec![Output::Records])
+            }
+            Sink::Reduce { per, ref reducers } => {
+                if let Some(per) = per {
+                    self.arg(per)?;
+                }
+
+                if reducers.is_empty() {
+                    return Err(PlanError::NoReducers);
+                }
+
+                reducers
+                    .iter()
+                    .map(|reducer| match *reducer {
+                        Reducer::Value { mask, .. } => {
+                            if let Some(mask) = mask {
+                                self.mask(mask)?;
+                            }
+
+                            Ok(Output::Elements(self.dtype))
+                        }
+                        Reducer::Any { mask } => {
+                            self.mask(mask)?;
+                            Ok(Output::Elements(DType::U8))
+                        }
+                    })
+                    .collect()
+            }
+            Sink::StoreMask { mask } => {
+                self.mask(mask)?;
+                Ok(vec![Output::Bits])
+            }
+        }
+    }
+}
+
+impl Plan {
+    /// Checks `spec` and returns a plan that can run.
+    pub fn new(spec: Spec) -> Result<Self, PlanError> {
+        let mut checker = Checker {
+            spec: &spec,
+            step: 0,
+            dtype: match spec.source {
+                Source::Load { dtype, .. } | Source::LoadRuns { dtype, .. } => dtype,
+            },
+            set: vec![false; usize::from(spec.masks)],
+            compacted: false,
+            bits: vec![None; spec.inputs.len()],
+        };
+
+        if let Source::LoadRuns { runs, records, .. } = spec.source {
+            checker.runs(runs)?;
+
+            if let Some(records) = records {
+                checker.arg(records)?;
+            }
+        }
+
+        for step in &spec.steps {
+            checker.step(step)?;
+            checker.step += 1;
+        }
+
+        let outputs = checker.sink()?;
+        let (dtype, compacts) = (checker.dtype, checker.compacted);
+
+        let scratch = Scratch::new(spec.masks);
+
+        Ok(Self {
+            spec,
+            dtype,
+            compacts,
+            scratch,
+            outputs,
+        })
+    }
+
+    /// Returns what the plan writes to each of its outputs.
+    pub fn outputs(&self) -> &[Output] {
+        &self.outputs
+    }
+}

@@ -6,7 +6,16 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck = "1.25.2"
 macerator = "0.6.0"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
 
 [dev-dependencies]
+criterion = "0.8.2"
 proptest = "1.12.0"
+serde_json = "1.0.157"
+
+[[bench]]
+name = "decode"
+harness = false
