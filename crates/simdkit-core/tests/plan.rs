@@ -102,16 +102,26 @@ proptest! {
     }
 
     #[test]
-    fn windows_match_chunks(data in prop::collection::vec(-1000i32..1000, 0..3000), per in 1usize..1500) {
+    fn windows_match_chunks(
+        data in prop::collection::vec(-1000i32..1000, 0..3000),
+        per in prop_oneof![1usize..40, 1usize..1500],
+        // Without an `any` reducer, one kernel call reduces every whole window of a chunk.
+        with_any: bool,
+    ) {
+        let mut reducers = vec![
+            json!({"reduce": "value", "kind": "min"}),
+            json!({"reduce": "value", "kind": "max"}),
+            json!({"reduce": "value", "kind": "sum", "mask": 0}),
+        ];
+
+        if with_any {
+            reducers.push(json!({"reduce": "any", "mask": 0}));
+        }
+
         let mut plan = plan(json!({
             "source": {"from": "load", "dtype": "i32"},
             "steps": [{"op": "compare", "kind": "gt", "value": {"arg": 1}, "mask": 0}],
-            "sink": {"to": "reduce", "per": 0, "reducers": [
-                {"reduce": "value", "kind": "min"},
-                {"reduce": "value", "kind": "max"},
-                {"reduce": "value", "kind": "sum", "mask": 0},
-                {"reduce": "any", "mask": 0},
-            ]},
+            "sink": {"to": "reduce", "per": 0, "reducers": reducers},
             "args": 2,
             "inputs": [],
             "masks": 1,
@@ -119,13 +129,13 @@ proptest! {
         let args = [per as f64, 500.0];
         let shape = plan.shape(data.len() * 4, &args).unwrap();
         let mut outputs: Vec<Vec<u8>> = shape.outputs.iter().map(|len| vec![0; *len]).collect();
-        let [min, max, sum, any] = outputs.as_mut_slice() else { unreachable!() };
+        let mut slices: Vec<&mut [u8]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
         let windows = plan
             .run(Io {
                 input: Input::Bytes(bytes(&data)),
                 args: &args,
                 inputs: &[],
-                outputs: &mut [min, max, sum, any],
+                outputs: &mut slices,
             })
             .unwrap();
         let chunks: Vec<&[i32]> = data.chunks(per).collect();
@@ -137,7 +147,10 @@ proptest! {
             values::<i32>(&outputs[2]),
             chunks.iter().map(|c| c.iter().filter(|x| **x > 500).sum()).collect::<Vec<i32>>()
         );
-        prop_assert_eq!(&outputs[3], &chunks.iter().map(|c| u8::from(c.iter().any(|x| *x > 500))).collect::<Vec<_>>());
+
+        if with_any {
+            prop_assert_eq!(&outputs[3], &chunks.iter().map(|c| u8::from(c.iter().any(|x| *x > 500))).collect::<Vec<_>>());
+        }
     }
 
     #[test]

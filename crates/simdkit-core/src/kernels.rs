@@ -365,6 +365,29 @@ pub fn reduce<S: Simd, T: Element>(data: &[T], op: Reduce, mask: Option<&[u8]>) 
     }
 }
 
+/// Reduces each window of `per` elements in `data` with `op` and writes one value for each window
+/// to `out`. Each value equals what [`reduce`] returns for that window. The length of `data` must
+/// be a multiple of `per`. One call for a whole chunk costs less than one [`reduce`] call for
+/// each window when the windows are short.
+#[with_simd]
+pub fn reduce_windows<S: Simd, T: Element>(
+    data: &[T],
+    per: usize,
+    op: Reduce,
+    mask: Option<&[u8]>,
+    out: &mut [T],
+) {
+    for (index, (window, out)) in data.chunks_exact(per).zip(out).enumerate() {
+        let mask = mask.map(|mask| &mask[index * per..][..per]);
+
+        *out = match op {
+            Reduce::Sum => fold(window, mask, op.start(), T::add),
+            Reduce::Min => fold(window, mask, op.start(), |x, y| if y < x { y } else { x }),
+            Reduce::Max => fold(window, mask, op.start(), |x, y| if y > x { y } else { x }),
+        };
+    }
+}
+
 /// Returns whether any mask byte is set.
 #[with_simd]
 pub fn any<S: Simd>(mask: &[u8]) -> bool {

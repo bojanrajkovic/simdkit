@@ -884,6 +884,41 @@ impl Plan {
                     let mut done = 0;
 
                     while done < len {
+                        // When the next element starts a window, one kernel call for each reducer
+                        // reduces every whole window left in the chunk.
+                        if let Some(per) = windows.per
+                            && windows.filled == 0
+                            && len - done >= per
+                            && reducers
+                                .iter()
+                                .all(|reducer| matches!(reducer, Reducer::Value { .. }))
+                        {
+                            let count = (len - done) / per;
+
+                            for (reducer, output) in reducers.iter().zip(io.outputs.iter_mut()) {
+                                let Reducer::Value { kind, mask } = *reducer else {
+                                    continue;
+                                };
+
+                                with_type!(dtype, T => {
+                                    let data = &stream.get::<T>(len)[done..][..count * per];
+                                    let mask = mask.map(|mask| {
+                                        &masks[usize::from(mask)][done..][..count * per]
+                                    });
+
+                                    // The kernel writes to `cast`, because the output can be
+                                    // unaligned.
+                                    kernels::reduce_windows(data, per, kind, mask, cast.get_mut::<T>(count));
+                                    output[windows.written * size..][..count * size]
+                                        .copy_from_slice(&cast.0[..count * size]);
+                                });
+                            }
+
+                            windows.written += count;
+                            done += count * per;
+                            continue;
+                        }
+
                         let count = match windows.per {
                             Some(per) => (per - windows.filled).min(len - done),
                             None => len - done,
