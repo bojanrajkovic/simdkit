@@ -271,18 +271,52 @@ pub fn swap_bytes<S: Simd, T: Element>(data: &mut [T]) {
     }
 }
 
-/// Rearranges the bytes within each group of `order.len()` bytes: byte `i` of a group becomes the
-/// group's old byte `order[i]`. `order.len()` must be at most 16, and `data.len()` must be a
-/// multiple of it.
-// shortcut: this loop moves one byte at a time. Replace it with pshufb and TBL when a benchmark
-// needs the speed.
-pub fn shuffle(data: &mut [u8], order: &[u8]) {
-    for group in data.chunks_exact_mut(order.len()) {
-        let mut old = [0u8; 16];
-        old[..group.len()].copy_from_slice(group);
+/// Shuffles groups of `$n` bytes. The loop reads each group as one little-endian integer and builds
+/// the result with shifts. The macro computes the shift amounts once, before the loop, so the
+/// compiler vectorizes the loop. The compiler doesn't vectorize a loop that indexes the group with
+/// `order`.
+macro_rules! shuffle_words {
+    ($data:expr, $order:expr, $word:ty, $n:literal) => {{
+        let mut shifts = [0u32; $n];
 
-        for (byte, &from) in group.iter_mut().zip(order) {
-            *byte = old[usize::from(from)];
+        for (shift, &from) in shifts.iter_mut().zip($order) {
+            *shift = 8 * u32::from(from);
+        }
+
+        for group in $data.as_chunks_mut::<$n>().0 {
+            let old = <$word>::from_le_bytes(*group);
+            let mut new: $word = 0;
+
+            for (to, shift) in shifts.iter().enumerate() {
+                new |= ((old >> shift) & 0xFF) << (8 * to);
+            }
+
+            *group = new.to_le_bytes();
+        }
+    }};
+}
+
+/// Rearranges the bytes within each group of `order.len()` bytes: byte `i` of a group becomes the
+/// group's old byte `order[i]`. `order.len()` must be at most 16, `data.len()` must be a multiple
+/// of it, and every value in `order` must be below it.
+#[with_simd]
+pub fn shuffle<S: Simd>(data: &mut [u8], order: &[u8]) {
+    match order.len() {
+        2 => shuffle_words!(data, order, u16, 2),
+        4 => shuffle_words!(data, order, u32, 4),
+        8 => shuffle_words!(data, order, u64, 8),
+        // shortcut: this loop moves one byte at a time. A 16-byte group uses it because the
+        // compiler doesn't vectorize shifts of a `u128`. Use pshufb and TBL when a benchmark needs
+        // the speed.
+        _ => {
+            for group in data.chunks_exact_mut(order.len()) {
+                let mut old = [0u8; 16];
+                old[..group.len()].copy_from_slice(group);
+
+                for (byte, &from) in group.iter_mut().zip(order) {
+                    *byte = old[usize::from(from)];
+                }
+            }
         }
     }
 }

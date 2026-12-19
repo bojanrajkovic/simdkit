@@ -1,5 +1,6 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use simdkit_core::kernels;
 use simdkit_core::{DType, Input, Io, Plan, PlanError, RunError, Shape};
 
 fn plan(spec: Value) -> Plan {
@@ -857,4 +858,29 @@ fn plan_new_rejects_a_shift_step_on_float_elements() {
             found: DType::F32
         }
     ));
+}
+
+proptest! {
+    #[test]
+    fn the_shuffle_kernel_matches_a_loop_that_moves_one_byte_at_a_time(
+        (order, groups) in prop::sample::select(vec![1usize, 2, 4, 8, 16]).prop_flat_map(|size| (
+            prop::collection::vec(0..size as u8, size),
+            0usize..300,
+        )),
+        seed: u64,
+    ) {
+        let size = order.len();
+        let data: Vec<u8> = (0..size * groups)
+            .map(|i| (seed.wrapping_mul(i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+            .collect();
+        let expected: Vec<u8> = data
+            .chunks_exact(size)
+            .flat_map(|group| order.iter().map(|&from| group[usize::from(from)]))
+            .collect();
+        let mut found = data.clone();
+
+        kernels::shuffle(&mut found, &order);
+
+        prop_assert_eq!(found, expected);
+    }
 }
