@@ -838,6 +838,18 @@ impl Plan {
                 };
 
                 match sizes.source {
+                    // A run of one byte per record, such as one channel of a pixel, has its own
+                    // kernel. The loop below would copy each byte with a separate call.
+                    Some(layout) if layout.count == 1 && size == 1 => {
+                        let from = reading.record * layout.every + layout.at;
+
+                        kernels::gather_bytes(
+                            &input[from..],
+                            layout.every,
+                            &mut stream.0[..chunk.len],
+                        );
+                        reading.record += chunk.len;
+                    }
                     Some(layout) => {
                         let mut filled = 0;
 

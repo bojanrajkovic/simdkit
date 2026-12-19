@@ -271,6 +271,41 @@ pub fn swap_bytes<S: Simd, T: Element>(data: &mut [T]) {
     }
 }
 
+/// Copies the first byte of every `E`-byte record of `input` to `out`.
+#[inline(always)]
+fn first_bytes<const E: usize>(input: &[u8], out: &mut [u8]) {
+    for (to, record) in out.iter_mut().zip(input.as_chunks::<E>().0) {
+        *to = record[0];
+    }
+}
+
+/// Copies `input[i * every]` to `out[i]` for every index `i` of `out`. `input` must be longer than
+/// `(out.len() - 1) * every` bytes.
+#[with_simd]
+pub fn gather_bytes<S: Simd>(input: &[u8], every: usize, out: &mut [u8]) {
+    // The last record can be shorter than `every` bytes, so the loops below copy every record
+    // except the last.
+    let Some((last, whole)) = out.split_last_mut() else {
+        return;
+    };
+
+    // The compiler vectorizes a loop whose record size is a constant, so each common record size
+    // has its own loop.
+    match every {
+        2 => first_bytes::<2>(input, whole),
+        3 => first_bytes::<3>(input, whole),
+        4 => first_bytes::<4>(input, whole),
+        8 => first_bytes::<8>(input, whole),
+        _ => {
+            for (to, record) in whole.iter_mut().zip(input.chunks_exact(every)) {
+                *to = record[0];
+            }
+        }
+    }
+
+    *last = input[whole.len() * every];
+}
+
 /// Shuffles groups of `$n` bytes. The loop reads each group as one little-endian integer and builds
 /// the result with shifts. The macro computes the shift amounts once, before the loop, so the
 /// compiler vectorizes the loop. The compiler doesn't vectorize a loop that indexes the group with

@@ -884,3 +884,33 @@ proptest! {
         prop_assert_eq!(found, expected);
     }
 }
+
+proptest! {
+    #[test]
+    fn loading_one_byte_per_record_matches_a_plain_loop(
+        // Record sizes 2, 3, 4, and 8 each have their own loop in the kernel.
+        (every, at) in (1usize..10).prop_flat_map(|every| (Just(every), 0..every)),
+        // 3000 records span three chunks.
+        records in 0usize..3000,
+        seed: u64,
+    ) {
+        let mut plan = plan(json!({
+            "source": {"from": "loadRuns", "dtype": "u8", "runs": {"every": 0, "at": 1, "count": 2}},
+            "steps": [{"op": "arith", "kind": "add", "value": {"arg": 3}}],
+            "sink": {"to": "store"},
+            "args": 4,
+            "inputs": [],
+            "masks": 0,
+        }));
+        let input: Vec<u8> = (0..every * records)
+            .map(|i| (seed.wrapping_mul(i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8)
+            .collect();
+        let expected: Vec<u8> = input
+            .chunks_exact(every)
+            .map(|record| record[at].wrapping_add(1))
+            .collect();
+        let found = run(&mut plan, &input, &[every as f64, at as f64, 1.0, 1.0], &[], 1);
+
+        prop_assert_eq!(found, expected);
+    }
+}
