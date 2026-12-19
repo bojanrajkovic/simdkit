@@ -78,13 +78,13 @@ type ArgOf<V> = V extends string ? V : never;
 type InputOf<V, D> = V extends SideInput<infer N> ? { [K in N]: D } : unknown;
 
 /** Locates runs of elements in fixed-size records. */
-export interface Runs<V extends Scalar = Scalar> {
+export interface Runs {
   /** The size of a record in bytes. */
-  every: V;
+  every: Scalar;
   /** The byte offset of the run within each record. */
-  at: V;
+  at: Scalar;
   /** The number of elements in each run. */
-  count: V;
+  count: Scalar;
 }
 
 export interface ByteOrder {
@@ -569,10 +569,10 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
    * Writes one run of elements into each record of `out` and leaves the records' other bytes
    * unchanged. `out` is required, and `run` returns it.
    */
-  storeRuns<V extends Scalar>(
-    runs: Runs<V>,
+  storeRuns<const R extends Runs>(
+    runs: R,
     options: ByteOrder = {},
-  ): RecordsPlan<In, RunArgs<A | ArgOf<V>, I>> {
+  ): RecordsPlan<In, RunArgs<A | ArgOf<R[keyof Runs]>, I>> {
     const draft = new Draft(this.#state);
     const sink = { to: "storeRuns", runs: draft.runs(runs), ...options };
 
@@ -700,11 +700,11 @@ export function plan() {
      * Reads one run of `dtype` elements from each fixed-size record of the input. With `records`,
      * the plan reads that many records. Without it, the plan reads every whole record.
      */
-    loadRuns<D extends DType, V extends Scalar, R extends Scalar = never>(
+    loadRuns<D extends DType, const L extends Runs, R extends Scalar = never>(
       dtype: D,
-      runs: Runs<V>,
+      runs: L,
       options: ByteOrder & { records?: R } = {},
-    ): Stream<D, ArgOf<V> | ArgOf<R>, unknown, never, Uint8Array> {
+    ): Stream<D, ArgOf<L[keyof Runs]> | ArgOf<R>, unknown, never, Uint8Array> {
       const empty: State = { source: {}, dtype, steps: [], args: [], inputs: [], masks: [] };
       const draft = new Draft(empty);
       const { records, ...order } = options;
