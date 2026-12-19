@@ -153,7 +153,7 @@ created, and every run reuses that memory.
 
 ## Build and test
 
-`mise install` installs Rust, Node, and pnpm.
+`mise install` installs Rust, Node, pnpm, Bun, and Deno.
 
 ```sh
 pnpm install
@@ -162,6 +162,9 @@ cargo bench
 pnpm --filter simdkit build
 pnpm --filter simdkit test
 ```
+
+Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test` and
+`deno test --allow-all --no-check test/` in `packages/simdkit`.
 
 ## License
 

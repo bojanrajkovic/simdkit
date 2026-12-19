@@ -48,7 +48,8 @@
   "files": [
     "dist",
     "native.js",
-    "native.d.ts"
+    "native.d.ts",
+    "*.node"
   ],
   "napi": {
     "binaryName": "simdkit"

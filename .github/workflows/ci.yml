@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The x64 runner tests the AVX2 kernels, and the arm64 runner tests the NEON kernels.
-        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+        # The x64 runner tests the AVX2 kernels, and the arm64 runners test the NEON kernels.
+        runner: [ubuntu-26.04, ubuntu-26.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read # checks out the repository
@@ -43,6 +43,11 @@ jobs:
       - run: pnpm --filter simdkit build
       - run: pnpm --filter simdkit typecheck
       - run: pnpm --filter simdkit test
+      # Bun and Deno load the same addon through their own Node-API support.
+      - run: bun test
+        working-directory: packages/simdkit
+      - run: deno test --allow-all --no-check test/
+        working-directory: packages/simdkit
 
   workflows:
     name: Audit the workflows
