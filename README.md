@@ -166,6 +166,15 @@ pnpm --filter simdkit test
 Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test` and
 `deno test --allow-all --no-check test/` in `packages/simdkit`.
 
+## Package
+
+The Package workflow builds the addon for Linux on x64 and arm64, with glibc and with musl, and
+for macOS on arm64. It tests each addon, packs all five into one npm tarball, and attests the
+tarball. A manual run uploads the tarball as a workflow artifact. A run for a `v*` tag also
+attaches the tarball to the tag's GitHub release. The workflow doesn't publish to a registry.
+
+Verify a downloaded tarball with `gh attestation verify <file> --repo <owner>/<repo>`.
+
 ## License
 
 MIT or Apache-2.0, at your option.

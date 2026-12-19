@@ -1,0 +1,129 @@
+# Builds the addon for every supported platform, packs the addons into one npm tarball, and
+# attests the tarball. A run for a release tag also attaches the tarball to the tag's GitHub
+# release. The workflow doesn't publish to a registry.
+name: Package
+
+on:
+  push:
+    tags: ["v*"]
+  # A manual run builds and attests the tarball and uploads it as a workflow artifact.
+  workflow_dispatch:
+
+# Each job requests the permissions that it needs.
+permissions: {}
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  addon:
+    name: Build and test the addon (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The glibc builds run on the oldest Ubuntu runners, so that the addon loads on hosts
+          # with an older glibc.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read # checks out the repository
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The build runs without a cache, so that a cache written by another workflow run can't
+      # change the addon.
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+      - run: pnpm install --frozen-lockfile
+      - name: Build for glibc or macOS
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        run: pnpm --filter simdkit build:native --target "$TARGET"
+      # napi-rs links a musl addon with zig.
+      - name: Build for musl
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        run: |
+          rustup target add "$TARGET"
+          mise exec zig@0.15.2 -- pnpm --filter simdkit build:native --target "$TARGET" --cross-compile
+      - name: Test
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        run: pnpm --filter simdkit test
+      # A musl addon loads only where musl is the C library, so its tests run in Alpine.
+      - name: Test in Alpine
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        run: >-
+          docker run --rm --volume "$PWD/packages/simdkit:/simdkit:ro" --workdir /simdkit
+          node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3
+          node --test
+      # Every build writes the same native.d.ts and the same native.js, which loads the addon.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: addon-${{ matrix.target }}
+          path: |
+            packages/simdkit/*.node
+            packages/simdkit/native.js
+            packages/simdkit/native.d.ts
+          if-no-files-found: error
+
+  tarball:
+    name: Pack and attest the tarball
+    needs: addon
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # uploads the tarball to the release
+      id-token: write # requests the certificate that signs the attestation
+      attestations: write # stores the attestation
+      artifact-metadata: write # records where the attested tarball is stored
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: addon-*
+          path: packages/simdkit
+          merge-multiple: true
+      - run: pnpm install --frozen-lockfile
+      - name: Check that the tag matches the version in package.json
+        if: ${{ github.ref_type == 'tag' }}
+        run: test "$(jq --raw-output .version packages/simdkit/package.json)" = "${GITHUB_REF_NAME#v}"
+      - name: Pack
+        working-directory: packages/simdkit
+        run: |
+          pnpm exec tsc
+          pnpm pack
+          test "$(tar --list --file simdkit-*.tgz | grep --count '\.node$')" = 5
+      # The attestation records that this workflow built the tarball from this commit. Verify the
+      # tarball with `gh attestation verify <file> --repo <owner>/<repo>`.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: packages/simdkit/simdkit-*.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tarball
+          path: packages/simdkit/simdkit-*.tgz
+          if-no-files-found: error
+      - name: Attach the tarball to the release
+        if: ${{ github.ref_type == 'tag' }}
+        run: gh release upload "$GITHUB_REF_NAME" packages/simdkit/simdkit-*.tgz
