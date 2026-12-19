@@ -19,3 +19,7 @@ serde_json = "1.0.157"
 [[bench]]
 name = "decode"
 harness = false
+
+[[bench]]
+name = "kernels"
+harness = false
