@@ -15,6 +15,19 @@
 //! where `k[0] = x^192 mod P` and `k[1] = x^128 mod P`. Each product is a carry-less multiply of
 //! two 64-bit values, which x86 and ARM both have an instruction for.
 
+/// Returns whether [`fold`] uses the CPU's carry-less multiply instruction. Without the
+/// instruction, [`fold`] multiplies one bit at a time.
+pub fn has_instruction() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("ssse3");
+
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes");
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    false
+}
+
 /// Folds `data` into `state` with the constants `k = [x^192 mod P, x^128 mod P]`. `state` and `data`
 /// are bytes with the highest powers of `x` first. `data.len()` must be a multiple of 16.
 pub fn fold(state: &mut [u8; 16], data: &[u8], k: [u64; 2]) {
@@ -23,13 +36,13 @@ pub fn fold(state: &mut [u8; 16], data: &[u8], k: [u64; 2]) {
     debug_assert!(rest.is_empty());
 
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("ssse3") {
+    if has_instruction() {
         // SAFETY: the CPU has the features that `fold_x86` enables.
         return unsafe { fold_x86(state, blocks, k) };
     }
 
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("aes") {
+    if has_instruction() {
         // SAFETY: the CPU has the feature that `fold_arm` enables.
         return unsafe { fold_arm(state, blocks, k) };
     }

@@ -129,8 +129,8 @@ order.
 
 A run passes the elements through the steps 1024 at a time, so the elements that a step works on
 stay in the CPU's first-level cache. Each step is a plain loop. The compiler builds it once for
-each CPU feature level (AVX2, AVX-512, NEON, and a baseline), and the process picks one level when
-it starts.
+each CPU feature level (AVX-512, AVX2, SSE4.2, NEON, and plain scalar code), and the process picks
+one level when it starts. `capabilities()` from `simdkit/capabilities` returns that level.
 
 A run checks every length before it reads or writes. A plan allocates its working memory when it's
 created, and every run reuses that memory.

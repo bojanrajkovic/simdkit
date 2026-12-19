@@ -317,3 +317,25 @@ impl Plan {
         }
     }
 }
+
+/// The CPU features that the loops use in this process.
+#[napi(object)]
+pub struct Capabilities {
+    /// The CPU feature level that every loop runs at.
+    #[napi(ts_type = "'avx512' | 'avx2' | 'sse4.2' | 'neon' | 'scalar'")]
+    pub level: String,
+    /// Whether a `clmulFold` reducer uses the CPU's carry-less multiply instruction.
+    pub carryless_multiply: bool,
+}
+
+/// Returns the CPU feature level that the process picked when it started, and whether a
+/// `clmulFold` reducer uses the CPU's carry-less multiply instruction.
+#[napi]
+pub fn capabilities() -> Capabilities {
+    let capabilities = simdkit_core::capabilities();
+
+    Capabilities {
+        level: capabilities.level.to_owned(),
+        carryless_multiply: capabilities.carryless_multiply,
+    }
+}

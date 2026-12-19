@@ -8,6 +8,10 @@
     "node": ">=24"
   },
   "exports": {
+    "./capabilities": {
+      "types": "./dist/capabilities.d.ts",
+      "default": "./dist/capabilities.js"
+    },
     "./plan": {
       "types": "./dist/plan.d.ts",
       "default": "./dist/plan.js"
