@@ -11,6 +11,10 @@
     "./plan": {
       "types": "./dist/plan.d.ts",
       "default": "./dist/plan.js"
+    },
+    "./move": {
+      "types": "./dist/move.d.ts",
+      "default": "./dist/move.js"
     }
   },
   "files": [

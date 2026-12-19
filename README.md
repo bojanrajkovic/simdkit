@@ -65,6 +65,12 @@ array backed by a `SharedArrayBuffer`.
 A plan with a `compact` step needs room for every element it reads, because the run checks the
 output's length before it knows how many elements the step keeps.
 
+### Functions
+
+`simdkit/move` exports functions that run without a plan. `fillPattern(out, pattern)` fills an
+array with copies of a pattern. Use it to write the bytes that every fixed-size record shares,
+before `storeRuns` plans write the fields that differ.
+
 ## Plans
 
 A plan describes one pass over an array: where the elements come from, the steps that change them,
