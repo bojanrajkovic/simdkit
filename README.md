@@ -185,7 +185,9 @@ Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test
 The Package workflow builds the addon for Linux on x64 and arm64, with glibc and with musl, and
 for macOS on arm64. It tests each addon and packs all five into one npm tarball. A manual run
 uploads the tarball as a workflow artifact. A run for a `v*` tag also attaches the tarball to the
-tag's GitHub release. A maintainer publishes that tarball to npm with `npm publish`.
+tag's GitHub release and publishes it to npm. On npm, the package's trusted publisher is this
+workflow running in the `npm` environment, so the publish job authenticates with its GitHub
+identity token in place of a stored npm token.
 
 The Release workflow runs Release Please, which reads the commits on `main` and keeps open a pull
 request that bumps the version. When that pull request merges, Release Please creates the

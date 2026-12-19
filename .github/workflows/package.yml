@@ -1,6 +1,6 @@
 # Builds the addon for every supported platform, packs the addons into one npm tarball, and
-# attests the tarball when the repository is public. A run for a release tag also attaches the tarball to the tag's GitHub
-# release. The workflow doesn't publish to a registry.
+# attests the tarball when the repository is public. A run for a release tag also attaches the
+# tarball to the tag's GitHub release and publishes it to npm.
 name: Package
 
 on:
@@ -130,3 +130,32 @@ jobs:
       - name: Attach the tarball to the release
         if: ${{ github.ref_type == 'tag' }}
         run: gh release upload "$GITHUB_REF_NAME" packages/simdkit/simdkit-*.tgz
+
+  # On npm, the package's trusted publisher is this workflow running in the GitHub environment
+  # named npm. The job authenticates with its GitHub identity token, which npm exchanges for a
+  # publish credential. That token is the only npm credential the job uses. npm also records the
+  # build's provenance with the published version.
+  publish:
+    name: Publish to npm
+    if: ${{ github.ref_type == 'tag' }}
+    needs: tarball
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read # checks out the repository
+      id-token: write # requests the GitHub identity token
+    steps:
+      # mise reads mise.toml from the checkout and installs the pinned Node version, which
+      # includes npm.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tarball
+      - run: npm publish simdkit-*.tgz
