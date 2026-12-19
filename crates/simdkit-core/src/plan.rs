@@ -136,6 +136,15 @@ pub enum Reducer {
     Value { kind: Reduce, mask: Option<u16> },
     /// Writes 1 when `mask` is set for any element, and 0 otherwise.
     Any { mask: u16 },
+    /// Reads the bytes of each window as a polynomial over GF(2), where the first byte has the
+    /// highest powers of `x`, and folds them into 16 bytes that leave the same remainder when
+    /// divided by a generator polynomial `P`. Folding is the slow part of a CRC. `k` is
+    /// `[x^192 mod P, x^128 mod P]`, as hexadecimal strings. The stream must be `u8`, and each
+    /// window's length must be a multiple of 16.
+    ClmulFold {
+        #[serde(deserialize_with = "hex_pair")]
+        k: [u64; 2],
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,6 +171,14 @@ pub enum Sink {
     },
     /// Writes `mask` to output 0 as packed bits, lowest bit first.
     StoreMask { mask: u16 },
+}
+
+/// Reads two 64-bit numbers from hexadecimal strings, because JSON numbers lose bits above 2^53.
+fn hex_pair<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u64; 2], D::Error> {
+    let [a, b] = <[String; 2]>::deserialize(deserializer)?;
+    let parse = |text: String| u64::from_str_radix(&text, 16).map_err(serde::de::Error::custom);
+
+    Ok([parse(a)?, parse(b)?])
 }
 
 /// Describes a plan as data.
@@ -209,6 +226,8 @@ pub enum PlanError {
         "step {step} shuffles groups of {len} bytes: the group length must be a power of two from 1 to 16 and a multiple of the element size, and each index must be less than the group length"
     )]
     Shuffle { step: usize, len: usize },
+    #[error("clmulFold reads bytes, but the stream's element type is {found:?}")]
+    FoldType { found: DType },
     #[error("a reduce sink needs at least one reducer")]
     NoReducers,
 }
@@ -428,6 +447,17 @@ impl Checker<'_> {
                         }
                         Reducer::Any { mask } => {
                             self.mask(mask)?;
+                            Ok(Output::Elements(DType::U8))
+                        }
+                        Reducer::ClmulFold { .. } => {
+                            // A fold takes whole 16-byte blocks. A compact step removes elements, so the
+                            // blocks no longer line up with the input.
+                            self.aligned()?;
+
+                            if self.dtype != DType::U8 {
+                                return Err(PlanError::FoldType { found: self.dtype });
+                            }
+
                             Ok(Output::Elements(DType::U8))
                         }
                     })

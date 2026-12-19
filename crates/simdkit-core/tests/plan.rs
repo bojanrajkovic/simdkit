@@ -370,3 +370,30 @@ fn records_too_large_to_address_are_rejected() {
         Err(RunError::TooLarge)
     );
 }
+
+#[test]
+fn clmul_fold_writes_16_bytes_for_each_window() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "u8"},
+        "steps": [],
+        "sink": {"to": "reduce", "per": 0, "reducers": [
+            {"reduce": "clmulFold", "k": ["0", "0"]},
+        ]},
+        "args": 1,
+        "inputs": [],
+        "masks": 0,
+    }));
+    // With both constants 0, a fold returns its last block. Each window spans two chunks.
+    let data: Vec<u8> = (0..4096).map(|i| (i * 7 % 256) as u8).collect();
+    let last_blocks = [&data[2032..2048], &data[4080..]].concat();
+
+    assert_eq!(run(&mut plan, &data, &[2048.0], &[], 16), last_blocks);
+    assert_eq!(
+        plan.shape(40, &[16.0]),
+        Err(RunError::PartialBlock { len: 8 })
+    );
+    assert_eq!(
+        plan.shape(48, &[24.0]),
+        Err(RunError::PartialBlock { len: 24 })
+    );
+}

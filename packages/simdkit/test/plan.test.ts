@@ -142,3 +142,48 @@ test("the builder rejects a mask that no step set", () => {
   // @ts-expect-error No step names a mask "valid".
   assert.throws(() => plan().load("f64").select("valid", 0), TypeError);
 });
+
+/**
+ * Returns the CRC-16/CCITT-FALSE of `bytes` with `crc` as the initial value. With 0, that is the
+ * remainder of `bytes * x^16` divided by 0x11021.
+ */
+function crc16(bytes: Uint8Array, crc = 0): number {
+  for (const byte of bytes) {
+    crc ^= byte << 8;
+
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+
+  return crc;
+}
+
+/** Returns `x^power mod 0x11021`. */
+function xPower(power: number): bigint {
+  let value = 1n;
+
+  for (let i = 0; i < power; i += 1) {
+    value <<= 1n;
+    value ^= value >> 16n ? 0x11021n : 0n;
+  }
+
+  return value;
+}
+
+test("crc16 of the bytes that clmulFold wrote matches the CRC of the whole message", () => {
+  const fold = plan()
+    .load("u8")
+    .per("blockBytes")
+    .reduce({ folded: { clmulFold: [xPower(192), xPower(128)] } });
+  const message = Uint8Array.from({ length: 2 * 4096 + 5 }, (_, index) => (index * 31 + 7) % 256);
+  // The fold takes whole 16-byte blocks. `crc16` reads the 5 bytes after them.
+  const blocks = message.subarray(0, 2 * 4096);
+  const { folded } = fold.run(blocks, { blockBytes: blocks.length });
+  // The initial value 0xFFFF is the same as inverting the message's first two bytes.
+  const initial = crc16(Uint8Array.from(message, (_, index) => (index < 2 ? 0xff : 0)));
+
+  assert.equal(crc16(new TextEncoder().encode("123456789"), 0xffff), 0x29b1);
+  assert.equal(folded.length, 16);
+  assert.equal(crc16(message.subarray(blocks.length), crc16(folded)) ^ initial, crc16(message, 0xffff));
+});

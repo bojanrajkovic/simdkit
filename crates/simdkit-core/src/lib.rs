@@ -1,6 +1,7 @@
 //! SIMD array primitives. A [`Plan`] reads elements from bytes, runs a chain of steps over them in
 //! cache-sized chunks, and writes the results.
 
+mod clmul;
 mod dtype;
 mod exec;
 pub mod kernels;

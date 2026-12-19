@@ -118,16 +118,25 @@ export interface RecordsPlan<In, Args> {
 
 /**
  * A reducer of a `reduce` sink. `where` is the name of a mask, and the reducer reads only the
- * elements where the mask is set.
+ * elements where the mask is set. `any` writes 1 for a window where the mask is set for any
+ * element, and 0 otherwise.
+ *
+ * `clmulFold` does the slow part of a CRC. It reads each window of a `u8` stream as a polynomial
+ * over GF(2), with the highest powers of `x` in the first byte, and writes 16 bytes that leave the
+ * same remainder when divided by a generator polynomial `P`. Its two constants are
+ * `[x^192 mod P, x^128 mod P]`. Each window's length must be a multiple of 16.
  */
 export type Reducer<M extends string> =
   | "sum"
   | "min"
   | "max"
   | { kind: "sum" | "min" | "max"; where: M }
-  | { any: M };
+  | { any: M }
+  | { clmulFold: readonly [bigint, bigint] };
 
-type ReducedArray<R, D extends DType> = R extends { any: string } ? Uint8Array : Arrays[D];
+type ReducedArray<R, D extends DType> = R extends { any: string } | { clmulFold: unknown }
+  ? Uint8Array
+  : Arrays[D];
 
 type Json = Record<string, unknown>;
 
@@ -244,7 +253,8 @@ export class MaskStep<D extends DType, A extends string, I, M extends string, In
   }
 }
 
-type Out = { name: string; dtype: DType };
+/** An output array. Each window writes `width` elements to it. `width` defaults to 1. */
+type Out = { name: string; dtype: DType; width?: number };
 
 /**
  * What `run` takes as `out` and returns: one array of elements, the caller's records, one array
@@ -330,7 +340,7 @@ class Runner {
     }
 
     return Object.fromEntries(
-      this.#outs.map(({ name }, index) => [name, trim(outputs[index]!, written)]),
+      this.#outs.map(({ name, width = 1 }, index) => [name, trim(outputs[index]!, written * width)]),
     );
   }
 }
@@ -618,6 +628,20 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
           return { reduce: "value", kind: reducer };
         }
 
+        if ("clmulFold" in reducer) {
+          // Writes the constants as hexadecimal strings, because JSON numbers lose bits above 2^53.
+          return {
+            reduce: "clmulFold",
+            k: reducer.clmulFold.map((k) => {
+              if (typeof k !== "bigint" || k < 0n || k >= 1n << 64n) {
+                throw new RangeError(`the clmulFold constant ${k} must be a bigint below 2^64`);
+              }
+
+              return k.toString(16);
+            }),
+          };
+        }
+
         return "any" in reducer
           ? { reduce: "any", mask: draft.mask(reducer.any) }
           : { reduce: "value", kind: reducer.kind, mask: draft.mask(reducer.where) };
@@ -625,6 +649,10 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
     };
     const outs = names.map((name) => {
       const reducer = reducers[name]!;
+      if (typeof reducer === "object" && "clmulFold" in reducer) {
+        return { name, dtype: "u8" as const, width: 16 };
+      }
+
       const any = typeof reducer === "object" && "any" in reducer;
 
       return { name, dtype: any ? ("u8" as const) : state.dtype };

@@ -5,12 +5,16 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::clmul;
 use crate::dtype::{DType, Element, with_type};
 use crate::kernels::{self, Splat};
 use crate::plan::{Plan, Reducer, Runs, Sink, Source, Step, Value};
 
 /// The number of elements the interpreter moves through the steps at a time.
 pub(crate) const CHUNK: usize = 1024;
+
+// A clmulFold reducer takes whole 16-byte blocks from each chunk.
+const _: () = assert!(CHUNK.is_multiple_of(16));
 
 /// A buffer for one chunk of elements of any type. Its alignment suits every element type.
 #[repr(C, align(64))]
@@ -117,6 +121,8 @@ pub enum RunError {
         "the stream has {bytes} bytes, which isn't a multiple of the shuffle group length {group}"
     )]
     PartialGroup { bytes: usize, group: usize },
+    #[error("clmulFold takes 16 bytes at a time, but a window has {len}")]
+    PartialBlock { len: usize },
     #[error("a window of 0 elements can't be reduced")]
     EmptyWindow,
     #[error("the records of the run take more bytes than this machine can address")]
@@ -263,11 +269,11 @@ struct Windows {
     /// The number of elements reduced in the current window.
     filled: usize,
     /// Each reducer's result so far for the current window, as the bytes of its value.
-    partial: Vec<[u8; 8]>,
+    partial: Vec<[u8; 16]>,
 }
 
-fn start(reducer: Reducer, dtype: DType) -> [u8; 8] {
-    let mut bytes = [0; 8];
+fn start(reducer: Reducer, dtype: DType) -> [u8; 16] {
+    let mut bytes = [0; 16];
 
     if let Reducer::Value { kind, .. } = reducer {
         with_type!(dtype, T => {
@@ -284,6 +290,7 @@ impl Windows {
             let size = match reducer {
                 Reducer::Value { .. } => dtype.size(),
                 Reducer::Any { .. } => 1,
+                Reducer::ClmulFold { .. } => 16,
             };
 
             output[self.written * size..][..size].copy_from_slice(&partial[..size]);
@@ -387,6 +394,21 @@ impl Plan {
             _ => (None, None),
         };
 
+        let folds = matches!(&self.spec.sink, Sink::Reduce { reducers, .. }
+            if reducers.iter().any(|reducer| matches!(reducer, Reducer::ClmulFold { .. })));
+
+        // Every window but the last has `per` elements, and the last has the rest.
+        if folds {
+            let last = per.map_or(elements, |per| elements % per);
+            let short = [per.unwrap_or(0), last]
+                .into_iter()
+                .find(|len| !len.is_multiple_of(16));
+
+            if let Some(len) = short {
+                return Err(RunError::PartialBlock { len });
+            }
+        }
+
         Ok(Sizes {
             elements,
             source,
@@ -439,6 +461,7 @@ impl Plan {
             .chain(reducers.iter().map(|reducer| match reducer {
                 Reducer::Value { .. } => SinkOutput::Windows(self.dtype.size()),
                 Reducer::Any { .. } => SinkOutput::Windows(1),
+                Reducer::ClmulFold { .. } => SinkOutput::Windows(16),
             }))
     }
 
@@ -784,6 +807,9 @@ impl Plan {
 
                                     partial[..size].copy_from_slice(bytemuck::bytes_of(&merged));
                                 }),
+                                Reducer::ClmulFold { k } => {
+                                    clmul::fold(partial, &stream.0[done..][..count], k);
+                                }
                                 Reducer::Any { mask } => {
                                     let mask = &masks[usize::from(mask)][done..][..count];
 
