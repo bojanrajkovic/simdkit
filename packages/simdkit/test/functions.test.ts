@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { add, maximum, mul, mulAdd } from "../src/arith.ts";
+import { add, bitAnd, bitOr, bitXor, maximum, mul, mulAdd } from "../src/arith.ts";
 import { between, gt, isNaN } from "../src/compare.ts";
 import { byteSwap, cast, shuffle } from "../src/convert.ts";
 import { clmulFold } from "../src/gf2.ts";
+import { and, not, or } from "../src/mask.ts";
 import { max, min, sum } from "../src/reduce.ts";
 import { compact, select } from "../src/select.ts";
 
@@ -63,6 +64,28 @@ test("select and compact read a mask of packed bits", () => {
 
   assert.deepEqual(select(a, mask, -1), new Int32Array([-1, 20, 30, 40]));
   assert.deepEqual(compact(a, mask), new Int32Array([20, 30, 40]));
+});
+
+test("bitwise functions combine the bits of integers and reject floats", () => {
+  const a = new Uint16Array([0b1100, 0xffff]);
+
+  assert.deepEqual(bitAnd(a, new Uint16Array([0b1010, 0x00f0])), new Uint16Array([0b1000, 0x00f0]));
+  assert.deepEqual(bitOr(a, 0b0001), new Uint16Array([0b1101, 0xffff]));
+  assert.deepEqual(bitXor(a, 0xffff), new Uint16Array([0xfff3, 0]));
+  assert.deepEqual(bitXor(new Int8Array([1]), -1), new Int8Array([-2]));
+  assert.deepEqual(bitAnd(new Int32Array([-1]), 0xffff0000), new Int32Array([-65536]));
+  assert.throws(() => bitAnd(new Float32Array(2), 1), TypeError);
+});
+
+test("mask functions combine the masks that comparisons return", () => {
+  const a = new Float64Array([1, 5, NaN, 7, 2, 9, 0, 3, 8]);
+  const high = gt(a, 4);
+  const odd = new Uint8Array([0b10101010, 0b0]);
+
+  assert.deepEqual(and(high, odd), new Uint8Array([0b00101010, 0b0]));
+  assert.deepEqual(or(high, odd), new Uint8Array([0b10101010, 0b1]));
+  assert.deepEqual(compact(a, not(high)), new Float64Array([1, NaN, 2, 0, 3]));
+  assert.throws(() => and(high, new Uint16Array(2) as never), TypeError);
 });
 
 test("reducers return one value", () => {

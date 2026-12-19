@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use simdkit_core::{Input, Io, Plan, PlanError, RunError, Shape};
+use simdkit_core::{DType, Input, Io, Plan, PlanError, RunError, Shape};
 
 fn plan(spec: Value) -> Plan {
     Plan::new(serde_json::from_value(spec).expect("the spec parses")).expect("the spec is valid")
@@ -476,6 +476,93 @@ fn a_run_is_rejected_before_it_writes() {
             needed: 128,
             found: 8
         })
+    );
+}
+
+#[test]
+fn bitwise_steps_combine_the_bits_of_each_element() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "u16"},
+        "steps": [
+            {"op": "arith", "kind": "and", "value": {"input": 0}},
+            {"op": "arith", "kind": "or", "value": {"arg": 0}},
+            {"op": "arith", "kind": "xor", "value": {"arg": 1}},
+        ],
+        "sink": {"to": "store"},
+        "args": 2,
+        "inputs": ["u16"],
+        "masks": 0,
+    }));
+    let a: Vec<u16> = (0..2500u32).map(|i| (i * 40_503) as u16).collect();
+    let b: Vec<u16> = (0..2500u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) as u16)
+        .collect();
+    let want: Vec<u16> = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| ((a & b) | 0x0101) ^ 0xFFFF)
+        .collect();
+
+    assert_eq!(
+        values::<u16>(&run(
+            &mut plan,
+            bytes(&a),
+            &[257.0, 65535.0],
+            &[bytes(&b)],
+            2
+        )),
+        want
+    );
+}
+
+#[test]
+fn a_bitwise_step_reads_its_argument_as_a_bit_pattern() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "i32"},
+        "steps": [
+            {"op": "arith", "kind": "and", "value": {"arg": 0}},
+            {"op": "arith", "kind": "xor", "value": {"arg": 1}},
+        ],
+        "sink": {"to": "store"},
+        "args": 2,
+        "inputs": [],
+        "masks": 0,
+    }));
+    let data = [-1i32, 0x1234_5678];
+
+    // 0xFFFF_0000 is above `i32::MAX`, and -1 sets every bit.
+    assert_eq!(
+        values::<i32>(&run(
+            &mut plan,
+            bytes(&data),
+            &[4_294_901_760.0, -1.0],
+            &[],
+            4
+        )),
+        [!(-65536i32), !0x1234_0000]
+    );
+}
+
+#[test]
+fn plan_new_rejects_a_bitwise_step_on_float_elements() {
+    let spec = json!({
+        "source": {"from": "load", "dtype": "i16"},
+        "steps": [
+            {"op": "cast", "to": "f32"},
+            {"op": "arith", "kind": "xor", "value": {"arg": 0}},
+        ],
+        "sink": {"to": "store"},
+        "args": 1,
+        "inputs": [],
+        "masks": 0,
+    });
+
+    assert_eq!(
+        Plan::new(serde_json::from_value(spec).unwrap()).unwrap_err(),
+        PlanError::BitwiseFloat {
+            step: 1,
+            found: DType::F32
+        }
     );
 }
 

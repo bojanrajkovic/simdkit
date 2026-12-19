@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::clmul;
 use crate::dtype::{CastTo, DType, Element, with_type};
-use crate::kernels::{self, Splat};
+use crate::kernels::{self, Arith, Splat};
 use crate::plan::{Affine, Keep, Plan, Reducer, Runs, Sink, Source, Step, Value};
 
 /// The number of elements the interpreter moves through the steps at a time.
@@ -314,8 +314,30 @@ impl Chunk<'_> {
     /// Reads a step's operand. It copies a side input to `side`, so the kernel reads aligned
     /// memory.
     fn operand<'a, T: Element>(&self, value: Value, side: &'a mut Register) -> Operand<'a, T> {
+        self.operand_with(value, side, T::from_f64)
+    }
+
+    /// Reads the operand of an arithmetic step. A bitwise step reads an argument as a bit pattern.
+    fn operand_for<'a, T: Element>(
+        &self,
+        kind: Arith,
+        value: Value,
+        side: &'a mut Register,
+    ) -> Operand<'a, T> {
+        match kind {
+            Arith::And | Arith::Or | Arith::Xor => self.operand_with(value, side, T::from_bits_f64),
+            _ => self.operand(value, side),
+        }
+    }
+
+    fn operand_with<'a, T: Element>(
+        &self,
+        value: Value,
+        side: &'a mut Register,
+        convert: fn(f64) -> T,
+    ) -> Operand<'a, T> {
         match value {
-            Value::Arg(index) => Operand::Splat(T::from_f64(self.args[usize::from(index)])),
+            Value::Arg(index) => Operand::Splat(convert(self.args[usize::from(index)])),
             Value::Input(index) => {
                 let size = size_of::<T>();
                 let from = &self.inputs[usize::from(index)][self.at * size..][..self.len * size];
@@ -830,7 +852,7 @@ impl Plan {
                     Step::Arith { kind, value } => with_type!(dtype, T => {
                         let data = data!(T, len);
 
-                        with_operand!(chunk.operand::<T>(value, side_a), other => {
+                        with_operand!(chunk.operand_for::<T>(kind, value, side_a), other => {
                             kernels::arith(data, kind, other);
                         });
                     }),

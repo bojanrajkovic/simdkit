@@ -58,6 +58,11 @@ pub enum Arith {
     /// Replaces each element with the larger of the element and the operand. When either is NaN,
     /// the element stays unchanged.
     Maximum,
+    /// Replaces each element with the bitwise AND of the element and the operand. `And`, `Or`, and
+    /// `Xor` require integer elements.
+    And,
+    Or,
+    Xor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -119,6 +124,9 @@ pub fn arith<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], op: Arith, othe
         Arith::Mul => map(data, other, T::mul),
         Arith::Minimum => map(data, other, |x, y| if y < x { y } else { x }),
         Arith::Maximum => map(data, other, |x, y| if y > x { y } else { x }),
+        Arith::And => map(data, other, T::bit_and),
+        Arith::Or => map(data, other, T::bit_or),
+        Arith::Xor => map(data, other, T::bit_xor),
     }
 }
 

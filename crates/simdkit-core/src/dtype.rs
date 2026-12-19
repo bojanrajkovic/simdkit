@@ -96,12 +96,20 @@ pub trait Element: Pod + PartialOrd + Send + Sync {
     /// Converts a plan argument as Rust's `as` does. For an integer type, the conversion truncates
     /// toward zero, saturates at the type's limits, and maps NaN to 0.
     fn from_f64(value: f64) -> Self;
+    /// Converts the argument of a bitwise step. An integer type keeps the low bits of the integer
+    /// that `value` holds, so -1 sets every bit and 0xFFFF_0000 keeps its bits as an `i32`.
+    fn from_bits_f64(value: f64) -> Self;
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
     /// Returns `self * a + b`. A float rounds after the multiply and again after the add, as
     /// JavaScript does.
     fn mul_add(self, a: Self, b: Self) -> Self;
+    /// Returns the bitwise AND of `self` and `other`. The float implementations operate on the
+    /// value's bit pattern, but `Plan::new` rejects a bitwise step on float elements.
+    fn bit_and(self, other: Self) -> Self;
+    fn bit_or(self, other: Self) -> Self;
+    fn bit_xor(self, other: Self) -> Self;
     /// Returns `self` when `keep` is 0xFF and `other` when it's 0. `pick` uses bitwise AND and OR,
     /// because the compiler vectorizes those operations in loops where it wouldn't vectorize a
     /// branch.
@@ -141,6 +149,14 @@ macro_rules! impl_element {
                 value as $ty
             }
             #[inline(always)]
+            fn from_bits_f64(value: f64) -> Self {
+                if value < 0.0 {
+                    value as i64 as $ty
+                } else {
+                    value as u64 as $ty
+                }
+            }
+            #[inline(always)]
             fn add(self, other: Self) -> Self {
                 self.wrapping_add(other)
             }
@@ -155,6 +171,18 @@ macro_rules! impl_element {
             #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {
                 self.wrapping_mul(a).wrapping_add(b)
+            }
+            #[inline(always)]
+            fn bit_and(self, other: Self) -> Self {
+                self & other
+            }
+            #[inline(always)]
+            fn bit_or(self, other: Self) -> Self {
+                self | other
+            }
+            #[inline(always)]
+            fn bit_xor(self, other: Self) -> Self {
+                self ^ other
             }
             #[inline(always)]
             fn pick(self, other: Self, keep: u8) -> Self {
@@ -185,6 +213,10 @@ macro_rules! impl_element {
                 value as $ty
             }
             #[inline(always)]
+            fn from_bits_f64(value: f64) -> Self {
+                value as $ty
+            }
+            #[inline(always)]
             fn add(self, other: Self) -> Self {
                 self + other
             }
@@ -199,6 +231,18 @@ macro_rules! impl_element {
             #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {
                 self * a + b
+            }
+            #[inline(always)]
+            fn bit_and(self, other: Self) -> Self {
+                Self::from_bits(self.to_bits() & other.to_bits())
+            }
+            #[inline(always)]
+            fn bit_or(self, other: Self) -> Self {
+                Self::from_bits(self.to_bits() | other.to_bits())
+            }
+            #[inline(always)]
+            fn bit_xor(self, other: Self) -> Self {
+                Self::from_bits(self.to_bits() ^ other.to_bits())
             }
             #[inline(always)]
             fn pick(self, other: Self, keep: u8) -> Self {

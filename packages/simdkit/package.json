@@ -40,6 +40,10 @@
       "types": "./dist/reduce.d.ts",
       "default": "./dist/reduce.js"
     },
+    "./mask": {
+      "types": "./dist/mask.d.ts",
+      "default": "./dist/mask.js"
+    },
     "./gf2": {
       "types": "./dist/gf2.d.ts",
       "default": "./dist/gf2.js"

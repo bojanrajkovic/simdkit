@@ -11,7 +11,7 @@
 
 import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
 
-function arith(op: "add" | "sub" | "mul" | "minimum" | "maximum") {
+function arith(op: "add" | "sub" | "mul" | "minimum" | "maximum" | "bitAnd" | "bitOr" | "bitXor") {
   return <T extends TypedArray>(a: T, b: T | number, out?: T): T => {
     const dtype = dtypeOf(a);
     const plan = cached(`${op} ${dtype} ${typeof b}`, () =>
@@ -36,6 +36,19 @@ export const minimum = arith("minimum");
 
 /** Returns the larger of `a` and `b` for each element. */
 export const maximum = arith("maximum");
+
+/**
+ * Returns the bitwise AND of `a` and `b` for each element. The arrays must hold integers.
+ * `bitAnd`, `bitOr`, and `bitXor` read a number as a bit pattern, so -1 sets every bit. To pass a
+ * 64-bit pattern above 2^53, pass an array.
+ */
+export const bitAnd = arith("bitAnd");
+
+/** Returns the bitwise OR of `a` and `b` for each element. The arrays must hold integers. */
+export const bitOr = arith("bitOr");
+
+/** Returns the bitwise XOR of `a` and `b` for each element. The arrays must hold integers. */
+export const bitXor = arith("bitXor");
 
 /** Returns `x * a + b` for each element. */
 export function mulAdd<T extends TypedArray>(x: T, a: T | number, b: T | number, out?: T): T {

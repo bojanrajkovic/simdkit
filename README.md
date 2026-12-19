@@ -85,15 +85,16 @@ try {
 }
 ```
 
-| Import            | Functions                                                              |
-| ----------------- | ---------------------------------------------------------------------- |
-| `simdkit/arith`   | `add`, `sub`, `mul`, `mulAdd`, `minimum`, `maximum`                    |
-| `simdkit/convert` | `cast`, `shuffle`, `byteSwap`                                          |
-| `simdkit/compare` | `lt`, `gt`, `eq`, `between`, `isNaN`, which return a mask              |
-| `simdkit/select`  | `select`, `compact`, which read a mask                                 |
-| `simdkit/reduce`  | `sum`, `min`, `max`                                                    |
-| `simdkit/gf2`     | `clmulFold`                                                            |
-| `simdkit/move`    | `fillPattern`                                                          |
+| Import            | Functions                                                                        |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `simdkit/arith`   | `add`, `sub`, `mul`, `mulAdd`, `minimum`, `maximum`, `bitAnd`, `bitOr`, `bitXor` |
+| `simdkit/convert` | `cast`, `shuffle`, `byteSwap`                                                    |
+| `simdkit/compare` | `lt`, `gt`, `eq`, `between`, `isNaN`, which return a mask                        |
+| `simdkit/mask`    | `and`, `or`, `not`, which combine masks                                          |
+| `simdkit/select`  | `select`, `compact`, which read a mask                                           |
+| `simdkit/reduce`  | `sum`, `min`, `max`                                                              |
+| `simdkit/gf2`     | `clmulFold`                                                                      |
+| `simdkit/move`    | `fillPattern`                                                                    |
 
 A mask is a `Uint8Array` of packed bits: one bit for each element, lowest bit first.
 

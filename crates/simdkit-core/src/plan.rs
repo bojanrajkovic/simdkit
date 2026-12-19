@@ -442,6 +442,10 @@ pub enum PlanError {
         "step {step} shuffles groups of {len} bytes: the group length must be a power of two from 1 to 16 and a multiple of the element size, and each index must be less than the group length"
     )]
     Shuffle { step: usize, len: usize },
+    #[error(
+        "step {step} is a bitwise step, which takes integers, but the element type is {found:?}"
+    )]
+    BitwiseFloat { step: usize, found: DType },
     #[error("clmulFold reads bytes, but the stream's element type is {found:?}")]
     FoldType { found: DType },
     #[error("a reduce sink needs at least one reducer")]
@@ -578,7 +582,16 @@ impl Checker<'_> {
     fn step(&mut self, step: &Step) -> Result<(), PlanError> {
         match *step {
             Step::Cast { to } => self.dtype = to,
-            Step::Arith { value, .. } => self.value(value)?,
+            Step::Arith { kind, value } => {
+                if matches!(kind, Arith::And | Arith::Or | Arith::Xor) && self.dtype.is_float() {
+                    return Err(PlanError::BitwiseFloat {
+                        step: self.step,
+                        found: self.dtype,
+                    });
+                }
+
+                self.value(value)?
+            }
             Step::MulAdd { a, b } => {
                 self.value(a)?;
                 self.value(b)?;

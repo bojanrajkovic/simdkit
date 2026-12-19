@@ -438,6 +438,30 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
     return this.#arith("maximum", value);
   }
 
+  /**
+   * Replaces each element with the bitwise AND of the element and `value`. The elements must be
+   * integers. The step reads a number as a bit pattern, so -1 sets every bit.
+   */
+  bitAnd<V extends Operand>(value: V) {
+    return this.#arith("and", value);
+  }
+
+  /**
+   * Replaces each element with the bitwise OR of the element and `value`. The elements must be
+   * integers. The step reads a number as a bit pattern, so -1 sets every bit.
+   */
+  bitOr<V extends Operand>(value: V) {
+    return this.#arith("or", value);
+  }
+
+  /**
+   * Replaces each element with the bitwise XOR of the element and `value`. The elements must be
+   * integers. The step reads a number as a bit pattern, so -1 sets every bit.
+   */
+  bitXor<V extends Operand>(value: V) {
+    return this.#arith("xor", value);
+  }
+
   /** Replaces each element `x` with `x * a + b`. */
   mulAdd<V extends Operand, W extends Operand>(a: V, b: W) {
     return this.#step<D, A | ArgOf<V> | ArgOf<W>, I & InputOf<V, D> & InputOf<W, D>, M>((draft) =>
