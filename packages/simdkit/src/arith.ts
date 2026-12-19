@@ -12,7 +12,18 @@
 import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
 
 function arith(
-  op: "add" | "sub" | "mul" | "div" | "minimum" | "maximum" | "bitAnd" | "bitOr" | "bitXor",
+  op:
+    | "add"
+    | "sub"
+    | "mul"
+    | "div"
+    | "minimum"
+    | "maximum"
+    | "bitAnd"
+    | "bitOr"
+    | "bitXor"
+    | "shiftLeft"
+    | "shiftRight",
 ) {
   return <T extends TypedArray>(a: T, b: T | number, out?: T): T => {
     const dtype = dtypeOf(a);
@@ -54,6 +65,19 @@ export const bitOr = arith("bitOr");
 
 /** Returns the bitwise XOR of `a` and `b` for each element. The arrays must hold integers. */
 export const bitXor = arith("bitXor");
+
+/**
+ * Returns each element of `a` with its bits shifted left by `b`. The arrays must hold integers.
+ * A shift uses `b` modulo the element's width in bits.
+ */
+export const shiftLeft = arith("shiftLeft");
+
+/**
+ * Returns each element of `a` with its bits shifted right by `b`. The arrays must hold integers.
+ * The shift copies a signed element's sign bit into the vacated high bits and sets an unsigned
+ * element's vacated bits to zero.
+ */
+export const shiftRight = arith("shiftRight");
 
 /**
  * Returns each element rounded to the nearest integer, or toward positive infinity for a tie, as

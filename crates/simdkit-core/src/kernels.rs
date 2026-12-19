@@ -65,6 +65,12 @@ pub enum Arith {
     And,
     Or,
     Xor,
+    /// Shifts each element's bits left by the operand modulo the element's width in bits.
+    /// `ShiftLeft` and `ShiftRight` require integer elements.
+    ShiftLeft,
+    /// Shifts each element's bits right. The shift copies a signed element's sign bit into the
+    /// vacated high bits and sets an unsigned element's vacated bits to zero.
+    ShiftRight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -130,6 +136,8 @@ pub fn arith<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], op: Arith, othe
         Arith::And => map(data, other, T::bit_and),
         Arith::Or => map(data, other, T::bit_or),
         Arith::Xor => map(data, other, T::bit_xor),
+        Arith::ShiftLeft => map(data, other, T::shift_left),
+        Arith::ShiftRight => map(data, other, T::shift_right),
     }
 }
 

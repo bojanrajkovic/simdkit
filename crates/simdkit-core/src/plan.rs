@@ -590,7 +590,11 @@ impl Checker<'_> {
         match *step {
             Step::Cast { to } => self.dtype = to,
             Step::Arith { kind, value } => {
-                if matches!(kind, Arith::And | Arith::Or | Arith::Xor) && self.dtype.is_float() {
+                if matches!(
+                    kind,
+                    Arith::And | Arith::Or | Arith::Xor | Arith::ShiftLeft | Arith::ShiftRight
+                ) && self.dtype.is_float()
+                {
                     return Err(PlanError::BitwiseFloat {
                         step: self.step,
                         found: self.dtype,

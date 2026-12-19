@@ -330,7 +330,12 @@ impl Chunk<'_> {
         side: &'a mut Register,
     ) -> Operand<'a, T> {
         match kind {
-            Arith::And | Arith::Or | Arith::Xor => self.operand_with(value, side, T::from_bits_f64),
+            // A bitwise step and a shift step both read the low bits of the argument. For a shift
+            // count above the element type's highest value, the step still shifts by the count
+            // modulo the type's width in bits.
+            Arith::And | Arith::Or | Arith::Xor | Arith::ShiftLeft | Arith::ShiftRight => {
+                self.operand_with(value, side, T::from_bits_f64)
+            }
             _ => self.operand(value, side),
         }
     }

@@ -97,7 +97,7 @@ try {
 
 | Import            | Functions                                                                        |
 | ----------------- | -------------------------------------------------------------------------------- |
-| `simdkit/arith`   | `add`, `sub`, `mul`, `div`, `round`, `abs`, `mulAdd`, `minimum`, `maximum`, `bitAnd`, `bitOr`, `bitXor` |
+| `simdkit/arith`   | `add`, `sub`, `mul`, `div`, `round`, `abs`, `mulAdd`, `minimum`, `maximum`, `bitAnd`, `bitOr`, `bitXor`, `shiftLeft`, `shiftRight` |
 | `simdkit/convert` | `cast`, `shuffle`, `byteSwap`                                                    |
 | `simdkit/compare` | `lt`, `gt`, `eq`, `between`, `isNaN`, which return a mask                        |
 | `simdkit/mask`    | `and`, `or`, `not`, which combine masks                                          |

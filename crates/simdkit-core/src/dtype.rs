@@ -121,6 +121,14 @@ pub trait Element: Pod + PartialOrd + Send + Sync {
     fn bit_and(self, other: Self) -> Self;
     fn bit_or(self, other: Self) -> Self;
     fn bit_xor(self, other: Self) -> Self;
+    /// Shifts the bits of `self` left by `count` and sets the vacated low bits to zero. The shift
+    /// uses `count` modulo the type's width in bits. The float implementations return `self`. A
+    /// plan never calls them, because `Plan::new` rejects a shift step on float elements.
+    fn shift_left(self, count: Self) -> Self;
+    /// Shifts the bits of `self` right by `count` modulo the type's width in bits. The signed
+    /// implementations copy the sign bit into the vacated high bits, and the unsigned
+    /// implementations set them to zero.
+    fn shift_right(self, count: Self) -> Self;
     /// Returns `self` when `keep` is 0xFF and `other` when it's 0. `pick` uses bitwise AND and OR,
     /// because the compiler vectorizes those operations in loops where it wouldn't vectorize a
     /// branch.
@@ -209,6 +217,14 @@ macro_rules! impl_element {
                 self ^ other
             }
             #[inline(always)]
+            fn shift_left(self, count: Self) -> Self {
+                self.wrapping_shl(count as u32)
+            }
+            #[inline(always)]
+            fn shift_right(self, count: Self) -> Self {
+                self.wrapping_shr(count as u32)
+            }
+            #[inline(always)]
             fn pick(self, other: Self, keep: u8) -> Self {
                 let keep = keep as i8 as $ty;
 
@@ -283,6 +299,14 @@ macro_rules! impl_element {
             #[inline(always)]
             fn bit_xor(self, other: Self) -> Self {
                 Self::from_bits(self.to_bits() ^ other.to_bits())
+            }
+            #[inline(always)]
+            fn shift_left(self, _count: Self) -> Self {
+                self
+            }
+            #[inline(always)]
+            fn shift_right(self, _count: Self) -> Self {
+                self
             }
             #[inline(always)]
             fn pick(self, other: Self, keep: u8) -> Self {

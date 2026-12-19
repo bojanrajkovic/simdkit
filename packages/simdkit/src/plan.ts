@@ -483,6 +483,24 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
     return this.#arith("xor", value);
   }
 
+  /**
+   * Shifts each element's bits left by `value` and sets the vacated low bits to zero. The
+   * elements must be integers. The step uses `value` modulo the element's width in bits, so
+   * shifting an 8-bit element by 9 shifts it by 1.
+   */
+  shiftLeft<V extends Operand>(value: V) {
+    return this.#arith("shiftleft", value);
+  }
+
+  /**
+   * Shifts each element's bits right by `value` modulo the element's width in bits. The elements
+   * must be integers. For a signed element, the step copies the sign bit into the vacated high
+   * bits, as `>>` does. For an unsigned element, it sets them to zero, as `>>>` does.
+   */
+  shiftRight<V extends Operand>(value: V) {
+    return this.#arith("shiftright", value);
+  }
+
   /** Replaces each element `x` with `x * a + b`. */
   mulAdd<V extends Operand, W extends Operand>(a: V, b: W) {
     return this.#step<D, A | ArgOf<V> | ArgOf<W>, I & InputOf<V, D> & InputOf<W, D>, M>((draft) =>

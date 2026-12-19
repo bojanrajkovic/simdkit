@@ -784,3 +784,77 @@ fn abs_returns_the_lowest_signed_integer_unchanged_and_clears_the_sign_bit_of_a_
     assert_eq!(found[2], f64::INFINITY);
     assert!(found[3].is_nan());
 }
+
+#[test]
+fn a_shift_uses_the_count_modulo_the_element_width_and_a_right_shift_copies_the_sign_bit() {
+    let spec = |dtype: &str, kind: &str| {
+        json!({
+            "source": {"from": "load", "dtype": dtype},
+            "steps": [{"op": "arith", "kind": kind, "value": {"arg": 0}}],
+            "sink": {"to": "store"},
+            "args": 1,
+            "inputs": [],
+            "masks": 0,
+        })
+    };
+
+    let unsigned: [u8; 4] = [0, 1, 0x81, 0xFF];
+    let found = run(
+        &mut plan(spec("u8", "shiftright")),
+        &unsigned,
+        &[1.0],
+        &[],
+        1,
+    );
+    assert_eq!(found, [0, 0, 0x40, 0x7F]);
+    let found = run(
+        &mut plan(spec("u8", "shiftleft")),
+        &unsigned,
+        &[1.0],
+        &[],
+        1,
+    );
+    assert_eq!(found, [0, 2, 0x02, 0xFE]);
+    // Counts of 9 and 257 both shift an 8-bit element by 1.
+    for count in [9.0, 257.0] {
+        let found = run(
+            &mut plan(spec("u8", "shiftleft")),
+            &unsigned,
+            &[count],
+            &[],
+            1,
+        );
+        assert_eq!(found, [0, 2, 0x02, 0xFE]);
+    }
+
+    let signed: [i16; 4] = [-32_768, -3, 3, 32_767];
+    let found: Vec<i16> = values(&run(
+        &mut plan(spec("i16", "shiftright")),
+        bytes(&signed),
+        &[1.0],
+        &[],
+        2,
+    ));
+    assert_eq!(found, [-16_384, -2, 1, 16_383]);
+}
+
+#[test]
+fn plan_new_rejects_a_shift_step_on_float_elements() {
+    let spec = json!({
+        "source": {"from": "load", "dtype": "f32"},
+        "steps": [{"op": "arith", "kind": "shiftleft", "value": {"arg": 0}}],
+        "sink": {"to": "store"},
+        "args": 1,
+        "inputs": [],
+        "masks": 0,
+    });
+    let error = Plan::new(serde_json::from_value(spec).unwrap()).unwrap_err();
+
+    assert!(matches!(
+        error,
+        PlanError::BitwiseFloat {
+            step: 0,
+            found: DType::F32
+        }
+    ));
+}

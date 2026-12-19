@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { abs, add, bitAnd, bitOr, bitXor, div, maximum, mul, mulAdd, round } from "../src/arith.ts";
+import {
+  abs,
+  add,
+  bitAnd,
+  bitOr,
+  bitXor,
+  div,
+  maximum,
+  mul,
+  mulAdd,
+  round,
+  shiftLeft,
+  shiftRight,
+} from "../src/arith.ts";
 import { between, gt, isNaN } from "../src/compare.ts";
 import { byteSwap, cast, shuffle } from "../src/convert.ts";
 import { clmulFold } from "../src/gf2.ts";
@@ -130,6 +143,17 @@ test("bitwise functions combine the bits of integers and reject floats", () => {
   assert.deepEqual(bitXor(new Int8Array([1]), -1), new Int8Array([-2]));
   assert.deepEqual(bitAnd(new Int32Array([-1]), 0xffff0000), new Int32Array([-65536]));
   assert.throws(() => bitAnd(new Float32Array(2), 1), TypeError);
+});
+
+test("shiftRight copies the sign bit of a signed element, and every other shift sets the vacated bits to zero", () => {
+  assert.deepEqual(shiftRight(new Uint8Array([0x81, 0xff]), 1), new Uint8Array([0x40, 0x7f]));
+  assert.deepEqual(shiftRight(new Int8Array([-127, 5]), 1), new Int8Array([-64, 2]));
+  assert.deepEqual(shiftLeft(new Uint8Array([0x81, 3]), 1), new Uint8Array([0x02, 6]));
+  assert.deepEqual(
+    shiftLeft(new Uint32Array([1, 1]), new Uint32Array([31, 33])),
+    new Uint32Array([0x8000_0000, 2]),
+  );
+  assert.throws(() => shiftLeft(new Float64Array(2), 1), TypeError);
 });
 
 test("mask functions combine the masks that comparisons return", () => {
