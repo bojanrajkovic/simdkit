@@ -75,9 +75,8 @@ test("the CRC-16 recipe matches a bit-at-a-time CRC for every length up to 100 b
 });
 
 // The COPY recipe encodes rows of two nullable float64 fields in the tuple format of Postgres
-// binary COPY. A tuple is a
-// 16-bit field count and then, for each field, a 32-bit length and the value. A null field has
-// the length -1 and no value.
+// binary COPY. A tuple is a 16-bit field count and then, for each field, a 32-bit length and the
+// value. A null field has the length -1 and no value.
 
 const FIELD_BYTES = 12;
 const ROW_BYTES = 2 + 2 * FIELD_BYTES;

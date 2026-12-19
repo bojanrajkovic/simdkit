@@ -30,7 +30,8 @@ pub fn capabilities() -> Capabilities {
         "V4" => "avx512",
         "V3" => "avx2",
         "V2" => "sse4.2",
-        "NeonFma" => "neon",
+        // macerator uses a separate NEON variant on a CPU with half-precision floats.
+        "NeonFma" | "NeonF16" => "neon",
         _ => "scalar",
     };
 
