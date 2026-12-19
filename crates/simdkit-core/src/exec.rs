@@ -10,24 +10,27 @@ use crate::dtype::{CastTo, DType, Element, with_type};
 use crate::kernels::{self, Arith, Splat};
 use crate::plan::{Affine, Keep, Plan, Reducer, Runs, Sink, Source, Step, Value};
 
-/// The number of elements the interpreter moves through the steps at a time.
-pub(crate) const CHUNK: usize = 1024;
+/// The size in bytes of a chunk. The interpreter moves the input through the steps one chunk at a
+/// time. The number of elements in a chunk is `CHUNK` divided by the size of the widest element
+/// type in the plan, so the chunk fits in a `Register` after any cast in the plan.
+const CHUNK: usize = 8192;
 
 /// The shortest run that the interpreter reads in place. The interpreter splits a run that it
 /// reads in place into chunks of its own, and its fixed work for each chunk takes longer than
 /// copying a short run's elements.
 const RUN_READ_IN_PLACE: usize = 256;
 
-// A clmulFold reducer folds whole 16-byte blocks from each chunk.
-const _: () = assert!(CHUNK.is_multiple_of(16));
+// A clmulFold reducer folds whole 16-byte blocks from each chunk, and a chunk's masks pack into
+// whole bytes. Both need a chunk of the widest elements to have a multiple of 16 elements.
+const _: () = assert!((CHUNK / 8).is_multiple_of(16));
 
 /// A buffer for one chunk of elements of any type. Its alignment suits every element type.
 #[repr(C, align(64))]
-struct Register([u8; CHUNK * 8]);
+struct Register([u8; CHUNK]);
 
 impl Register {
     fn new() -> Box<Self> {
-        Box::new(Self([0; CHUNK * 8]))
+        Box::new(Self([0; CHUNK]))
     }
 
     fn get<T: Element>(&self, len: usize) -> &[T] {
@@ -57,6 +60,7 @@ impl Scratch {
             stream: Register::new(),
             cast: Register::new(),
             sides: [Register::new(), Register::new()],
+            // A mask stores one byte for each element, and a chunk has at most `CHUNK` elements.
             masks: vec![vec![0; CHUNK]; usize::from(masks)],
         }
     }
@@ -790,6 +794,16 @@ impl Plan {
                         | Step::Select { .. }
                 )
             });
+        // The size in bytes of the widest element type in the plan, which is the loaded type or a
+        // type that a step casts to.
+        let widest = spec
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Cast { to } | Step::Scale { cast: Some(to), .. } => Some(to.size()),
+                _ => None,
+            })
+            .fold(size, usize::max);
         let mut reading = Cursor::default();
         let mut writing = Cursor::default();
         let mut written = 0;
@@ -809,7 +823,7 @@ impl Plan {
         let mut at = 0;
 
         while at < sizes.elements {
-            let most = (sizes.elements - at).min(CHUNK);
+            let most = (sizes.elements - at).min(CHUNK / widest);
             // The chunk's bytes in the input, or `None` once a step has moved the chunk to a register
             // or to the output.
             let mut source: Option<&[u8]> = None;

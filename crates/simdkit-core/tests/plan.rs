@@ -106,7 +106,7 @@ proptest! {
 
     #[test]
     fn windows_over_runs_match_a_plain_loop(
-        count in prop_oneof![1usize..40, 256usize..1300],
+        count in prop_oneof![1usize..40, 256usize..5000],
         before in 0usize..4,
         after in 0usize..4,
         records in 0usize..12,
@@ -148,7 +148,7 @@ proptest! {
 
     #[test]
     fn windows_match_chunks(
-        data in prop::collection::vec(-1000i32..1000, 0..3000),
+        data in prop::collection::vec(-1000i32..1000, 0..5000),
         per in prop_oneof![1usize..40, 1usize..1500],
         // Without an `any` reducer, one kernel call reduces every whole window of a chunk.
         with_any: bool,
@@ -203,7 +203,7 @@ proptest! {
         // An f32 can't hold every integer above 2^24.
         data in prop::collection::vec(
             prop_oneof![any::<i32>(), -3i32..3, 16_777_210i32..16_777_225],
-            0..2500,
+            0..5000,
         ),
         to in prop_oneof![Just(None), Just(Some("f32")), Just(Some("f64"))],
         stages in prop::collection::vec((0usize..4, 0usize..4, 0usize..4), 0..5),
@@ -277,7 +277,7 @@ proptest! {
     #[test]
     fn compact_keeps_the_masked_elements(
         // One element in ten is NaN, so some groups of 8 keep every element and some don't.
-        data in prop::collection::vec(prop_oneof![9 => -1e6f32..1e6, 1 => Just(f32::NAN)], 0..3000),
+        data in prop::collection::vec(prop_oneof![9 => -1e6f32..1e6, 1 => Just(f32::NAN)], 0..5000),
     ) {
         let mut plan = plan(json!({
             "source": {"from": "load", "dtype": "f32"},
@@ -297,7 +297,7 @@ proptest! {
     }
 
     #[test]
-    fn a_stored_mask_loads_back(data in prop::collection::vec(any::<u16>(), 0..3000)) {
+    fn a_stored_mask_loads_back(data in prop::collection::vec(any::<u16>(), 0..9000)) {
         let mut store = plan(json!({
             "source": {"from": "load", "dtype": "u16"},
             "steps": [{"op": "compare", "kind": "lt", "value": {"arg": 0}, "mask": 0}],
@@ -538,8 +538,8 @@ fn bitwise_steps_combine_the_bits_of_each_element() {
         "inputs": ["u16"],
         "masks": 0,
     }));
-    let a: Vec<u16> = (0..2500u32).map(|i| (i * 40_503) as u16).collect();
-    let b: Vec<u16> = (0..2500u32)
+    let a: Vec<u16> = (0..9000u32).map(|i| (i * 40_503) as u16).collect();
+    let b: Vec<u16> = (0..9000u32)
         .map(|i| i.wrapping_mul(2_654_435_761) as u16)
         .collect();
     let want: Vec<u16> = a
@@ -661,10 +661,10 @@ fn clmul_fold_writes_16_bytes_for_each_window() {
         "masks": 0,
     }));
     // With both constants 0, a fold returns its last block. Each window spans two chunks.
-    let data: Vec<u8> = (0..4096).map(|i| (i * 7 % 256) as u8).collect();
-    let last_blocks = [&data[2032..2048], &data[4080..]].concat();
+    let data: Vec<u8> = (0..32_768).map(|i| (i * 7 % 256) as u8).collect();
+    let last_blocks = [&data[16_368..16_384], &data[32_752..]].concat();
 
-    assert_eq!(run(&mut plan, &data, &[2048.0], &[], 16), last_blocks);
+    assert_eq!(run(&mut plan, &data, &[16_384.0], &[], 16), last_blocks);
     assert_eq!(
         plan.shape(40, &[16.0]),
         Err(RunError::PartialBlock { len: 8 })
@@ -890,8 +890,8 @@ proptest! {
     fn loading_one_byte_per_record_matches_a_plain_loop(
         // Record sizes 2, 3, 4, and 8 each have their own loop in the kernel.
         (every, at) in (1usize..10).prop_flat_map(|every| (Just(every), 0..every)),
-        // 3000 records span three chunks.
-        records in 0usize..3000,
+        // 20,000 records span three chunks.
+        records in 0usize..20_000,
         seed: u64,
     ) {
         let mut plan = plan(json!({
@@ -918,7 +918,7 @@ proptest! {
 proptest! {
     #[test]
     fn a_run_to_a_separate_output_matches_a_run_in_place(
-        data in prop::collection::vec(any::<f32>(), 0..3000),
+        data in prop::collection::vec(any::<f32>(), 0..5000),
         first in 0usize..9,
         then_abs: bool,
         numbers in prop::array::uniform2(-1e3f32..1e3),
