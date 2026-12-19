@@ -1,4 +1,4 @@
-// Checks the CRC and row recipes from docs/recipes.md against plain loops.
+// Checks the moving-average, CRC, and row recipes from docs/recipes.md against plain loops.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -14,6 +14,52 @@ function sequence(seed: number): () => number {
     return seed / 2 ** 32;
   };
 }
+
+test("the moving-average recipe matches a plain loop bit for bit", () => {
+  const average5 = plan()
+    .load("f64")
+    .add(input("second"))
+    .add(input("third"))
+    .add(input("fourth"))
+    .add(input("fifth"))
+    .div(5)
+    .store();
+  const random = sequence(11);
+
+  // With 4 samples, `windows` is 0 and the plan doesn't run. The 3000-sample array spans three
+  // chunks.
+  for (const length of [0, 4, 5, 6, 1023, 3000]) {
+    const samples = Float64Array.from({ length }, (_, index) =>
+      index % 97 === 13 ? Number.NaN : Math.round(random() * 60_000) - 30_000,
+    );
+    const smoothed = new Float64Array(length);
+    const windows = length - 4;
+
+    if (windows > 0) {
+      average5.run(
+        samples.subarray(0, windows),
+        {
+          second: samples.subarray(1),
+          third: samples.subarray(2),
+          fourth: samples.subarray(3),
+          fifth: samples.subarray(4),
+        },
+        smoothed.subarray(2, 2 + windows),
+      );
+    }
+
+    for (let i = 2; i < length - 2; i += 1) {
+      const sum =
+        (samples[i - 2] ?? 0) +
+        (samples[i - 1] ?? 0) +
+        (samples[i] ?? 0) +
+        (samples[i + 1] ?? 0) +
+        (samples[i + 2] ?? 0);
+
+      assert.ok(Object.is(smoothed[i], sum / 5), `sample ${i} of ${length}`);
+    }
+  }
+});
 
 // The CRC recipe computes CRC-16/CCITT-FALSE. Its generator polynomial is x^16 + x^12 + x^5 + 1
 // and its initial value is 0xFFFF.

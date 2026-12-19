@@ -66,6 +66,44 @@ The plan reduces the stored int16 values, so the caller scales two values per bu
 every sample. For a bucket with no valid sample, the plan writes the largest int16 to `low` and
 the smallest to `high`.
 
+## Smooth a signal with a moving average
+
+A centered moving average replaces each sample with the mean of the samples around it. The plan
+loads the first sample of each window and adds the window's other four samples to it. The plan
+reads those four from side inputs. Each side input is a view of the same array that starts one
+sample later than the last.
+
+```ts
+const average5 = plan()
+  .load("f64")
+  .add(input("second"))
+  .add(input("third"))
+  .add(input("fourth"))
+  .add(input("fifth"))
+  .div(5)
+  .store();
+
+const smoothed = new Float64Array(samples.length);
+const windows = samples.length - 4;
+
+if (windows > 0) {
+  average5.run(
+    samples.subarray(0, windows),
+    {
+      second: samples.subarray(1),
+      third: samples.subarray(2),
+      fourth: samples.subarray(3),
+      fifth: samples.subarray(4),
+    },
+    smoothed.subarray(2, 2 + windows),
+  );
+}
+```
+
+The plan writes every sample that has a full window. The first two and the last two samples of
+`smoothed` have a shorter window, so the caller computes those in a plain loop. The output must
+not overlap `samples`: `run` throws a `RangeError` when an output overlaps a side input.
+
 ## Compute a CRC
 
 A CRC is the remainder left when the message, read as a polynomial over GF(2), is divided by a
