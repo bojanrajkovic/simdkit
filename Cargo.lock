@@ -1004,9 +1004,11 @@ dependencies = [
 name = "simdkit-node"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "napi",
  "napi-build",
  "napi-derive",
+ "serde_json",
  "simdkit-core",
 ]
 
