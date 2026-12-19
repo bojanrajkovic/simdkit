@@ -42,21 +42,15 @@ impl View {
     /// it returns to JavaScript.
     fn of(env: &Env, value: &Unknown) -> Result<Self> {
         let (env_raw, value) = (env.raw(), value.raw());
-        let mut is_typed_array = false;
-
-        check_status!(unsafe { sys::napi_is_typedarray(env_raw, value, &mut is_typed_array) })?;
-
-        if !is_typed_array {
-            return type_error(env, "a run takes typed arrays");
-        }
-
         let mut kind = 0;
         let mut elements = 0;
         let mut data = std::ptr::null_mut();
         let mut buffer = std::ptr::null_mut();
         let mut offset = 0;
 
-        check_status!(unsafe {
+        // Node-API returns `napi_invalid_arg` for a value that isn't a typed array, without throwing
+        // a JavaScript exception.
+        let status = unsafe {
             sys::napi_get_typedarray_info(
                 env_raw,
                 value,
@@ -66,7 +60,13 @@ impl View {
                 &mut buffer,
                 &mut offset,
             )
-        })?;
+        };
+
+        if status == sys::Status::napi_invalid_arg {
+            return type_error(env, "a run takes typed arrays");
+        }
+
+        check_status!(status)?;
 
         // Node-API reports a SharedArrayBuffer as not an ArrayBuffer.
         let mut unshared = false;
