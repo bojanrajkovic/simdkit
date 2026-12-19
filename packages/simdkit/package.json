@@ -15,6 +15,30 @@
     "./move": {
       "types": "./dist/move.d.ts",
       "default": "./dist/move.js"
+    },
+    "./convert": {
+      "types": "./dist/convert.d.ts",
+      "default": "./dist/convert.js"
+    },
+    "./arith": {
+      "types": "./dist/arith.d.ts",
+      "default": "./dist/arith.js"
+    },
+    "./compare": {
+      "types": "./dist/compare.d.ts",
+      "default": "./dist/compare.js"
+    },
+    "./select": {
+      "types": "./dist/select.d.ts",
+      "default": "./dist/select.js"
+    },
+    "./reduce": {
+      "types": "./dist/reduce.d.ts",
+      "default": "./dist/reduce.js"
+    },
+    "./gf2": {
+      "types": "./dist/gf2.d.ts",
+      "default": "./dist/gf2.js"
     }
   },
   "files": [

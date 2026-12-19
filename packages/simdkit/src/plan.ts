@@ -34,7 +34,11 @@ export interface Arrays {
 export type DType = keyof Arrays;
 
 const ARRAYS: {
-  [D in DType]: { new (length: number): Arrays[D]; readonly BYTES_PER_ELEMENT: number };
+  [D in DType]: {
+    new (length: number): Arrays[D];
+    readonly BYTES_PER_ELEMENT: number;
+    readonly name: string;
+  };
 } = {
   u8: Uint8Array,
   i8: Int8Array,
@@ -266,7 +270,7 @@ class Runner {
   readonly #native: NativePlan;
   readonly #block: Float64Array;
   readonly #slots: readonly (readonly [string, number])[];
-  readonly #inputs: readonly string[];
+  readonly #inputs: State["inputs"];
   readonly #outs: readonly Out[];
   readonly #mode: Mode;
 
@@ -285,7 +289,7 @@ class Runner {
     this.#slots = state.args.flatMap((arg, index) =>
       typeof arg === "string" ? [[arg, index] as const] : [],
     );
-    this.#inputs = state.inputs.map((input) => input.name);
+    this.#inputs = state.inputs;
     this.#outs = outs;
     this.#mode = mode;
   }
@@ -303,7 +307,7 @@ class Runner {
       block[index] = value;
     }
 
-    const inputs = this.#inputs.map((name) => args[name]) as TypedArray[];
+    const inputs = this.#inputs.map(({ name, dtype }) => typed(args[name], dtype, `side input "${name}"`));
     const mode = this.#mode;
     const given = (mode === "arrays" ? (out ?? {}) : { out }) as Record<string, TypedArray | undefined>;
     let sizes: number[] | undefined;
@@ -312,7 +316,7 @@ class Runner {
       const array = Object.hasOwn(given, name) ? given[name] : undefined;
 
       if (array !== undefined) {
-        return array;
+        return typed(array, dtype, mode === "arrays" ? `output "${name}"` : "`out`");
       }
 
       if (mode === "records") {
@@ -353,6 +357,18 @@ type TypedArray = Arrays[DType];
  */
 function compile<P>(...parts: ConstructorParameters<typeof Runner>): P {
   return new Runner(...parts) as unknown as P;
+}
+
+/**
+ * Returns `value` when it's an instance of the typed array class for `dtype`, and throws a
+ * `TypeError` otherwise. Native code reads the array's bytes as `dtype`.
+ */
+function typed(value: unknown, dtype: DType, what: string): TypedArray {
+  if (!(value instanceof ARRAYS[dtype])) {
+    throw new TypeError(`${what} must be an instance of ${ARRAYS[dtype].name}`);
+  }
+
+  return value;
 }
 
 function trim(array: TypedArray, length: number): TypedArray {
@@ -422,9 +438,9 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
   }
 
   /**
-   * Converts each element to `to`, as a typed array does when it stores a number. There is one
-   * difference: a float outside an integer type's range becomes the nearest value in range. NaN
-   * becomes 0.
+   * Converts each element to the element type `to`. The result matches what a typed array stores
+   * for the same number, except that a float outside an integer type's range becomes the nearest
+   * value in range. NaN becomes 0, as it does in a typed array.
    */
   cast<D2 extends DType>(to: D2) {
     return this.#step<D2, A, I, M>((draft) => draft.step({ op: "cast", to }, to));

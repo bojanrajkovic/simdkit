@@ -67,9 +67,47 @@ output's length before it knows how many elements the step keeps.
 
 ### Functions
 
-`simdkit/move` exports functions that run without a plan. `fillPattern(out, pattern)` fills an
-array with copies of a pattern. Use it to write the bytes that every fixed-size record shares,
-before `storeRuns` plans write the fields that differ.
+To run one step over one array, call the function for that step. Each function builds a one-step plan on its first
+call and reuses it afterwards.
+
+```ts
+import { add } from "simdkit/arith";
+import { gt } from "simdkit/compare";
+import { compact } from "simdkit/select";
+
+try {
+  const celsius = add(kelvin, -273.15, scratch); // `kelvin` is a Float64Array; writes to `scratch`
+  const warm = compact(celsius, gt(celsius, 30)); // allocates the result
+} catch (error) {
+  // A function throws a RangeError when `scratch` is too short, and a TypeError when its
+  // arrays have different element types.
+  console.error(error);
+}
+```
+
+| Import            | Functions                                                              |
+| ----------------- | ---------------------------------------------------------------------- |
+| `simdkit/arith`   | `add`, `sub`, `mul`, `mulAdd`, `minimum`, `maximum`                    |
+| `simdkit/convert` | `cast`, `shuffle`, `byteSwap`                                          |
+| `simdkit/compare` | `lt`, `gt`, `eq`, `between`, `isNaN`, which return a mask              |
+| `simdkit/select`  | `select`, `compact`, which read a mask                                 |
+| `simdkit/reduce`  | `sum`, `min`, `max`                                                    |
+| `simdkit/gf2`     | `clmulFold`                                                            |
+| `simdkit/move`    | `fillPattern`                                                          |
+
+A mask is a `Uint8Array` of packed bits: one bit for each element, lowest bit first.
+
+Every function that returns an array takes an optional output array as its last argument, and
+handles it as `run` handles an output array. The second operand of an arithmetic or comparison
+function is a number, or an array with one element for each element of the first operand. A
+number is converted to the array's element type first, so `mul(int16Array, 0.1)` multiplies by 0.
+
+`fillPattern(out, pattern)` fills an array with copies of a pattern. Use it to write the bytes
+that every fixed-size record shares, before `storeRuns` plans write the fields that differ.
+
+Use a plan when a result passes through more than one step. A plan runs all its steps over each
+small part of the array while that part is in the CPU's cache, and it allocates no array between
+steps.
 
 ## Plans
 

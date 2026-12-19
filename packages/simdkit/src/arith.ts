@@ -1,0 +1,46 @@
+/**
+ * Arithmetic on each element of an array. The second operand is either a single number, which
+ * applies to every element, or an array with one element for each element of `a`. A number is
+ * converted to the array's element type first. On an integer array, the number loses its fraction,
+ * and a number outside the type's range becomes the nearest value in range.
+ *
+ * Every function writes the result to `out` when the caller passes one, and allocates the result
+ * otherwise.
+ * `out` can be `a` itself, but not another operand.
+ */
+
+import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
+
+function arith(op: "add" | "sub" | "mul" | "minimum" | "maximum") {
+  return <T extends TypedArray>(a: T, b: T | number, out?: T): T => {
+    const dtype = dtypeOf(a);
+    const plan = cached(`${op} ${dtype} ${typeof b}`, () => stream(dtype)[op](operand("b", b)).store());
+
+    return plan.run(a, { b }, out) as T;
+  };
+}
+
+/** Returns `a + b` for each element. Integers wrap. */
+export const add = arith("add");
+
+/** Returns `a - b` for each element. Integers wrap. */
+export const sub = arith("sub");
+
+/** Returns `a * b` for each element. Integers wrap. */
+export const mul = arith("mul");
+
+/** Returns the smaller of `a` and `b` for each element. */
+export const minimum = arith("minimum");
+
+/** Returns the larger of `a` and `b` for each element. */
+export const maximum = arith("maximum");
+
+/** Returns `x * a + b` for each element. */
+export function mulAdd<T extends TypedArray>(x: T, a: T | number, b: T | number, out?: T): T {
+  const dtype = dtypeOf(x);
+  const plan = cached(`mulAdd ${dtype} ${typeof a} ${typeof b}`, () =>
+    stream(dtype).mulAdd(operand("a", a), operand("b", b)).store(),
+  );
+
+  return plan.run(x, { a, b }, out) as T;
+}
