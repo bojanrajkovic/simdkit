@@ -441,6 +441,14 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
     return this.#step<D, A, I, M>((draft) => draft.step({ op: "round" }));
   }
 
+  /**
+   * Replaces each element with its absolute value. The step returns the lowest value of a signed
+   * integer type unchanged, because its negation overflows.
+   */
+  abs() {
+    return this.#step<D, A, I, M>((draft) => draft.step({ op: "abs" }));
+  }
+
   /** Replaces each element with `value` where `value` is smaller. */
   minimum<V extends Operand>(value: V) {
     return this.#arith("minimum", value);

@@ -66,6 +66,17 @@ export function round<T extends Float32Array | Float64Array>(a: T, out?: T): T {
   return plan.run(a, {}, out) as T;
 }
 
+/**
+ * Returns the absolute value of each element. `abs` returns the lowest value of a signed integer
+ * type unchanged.
+ */
+export function abs<T extends TypedArray>(a: T, out?: T): T {
+  const dtype = dtypeOf(a);
+  const plan = cached(`abs ${dtype}`, () => stream(dtype).abs().store());
+
+  return plan.run(a, {}, out) as T;
+}
+
 /** Returns `x * a + b` for each element. */
 export function mulAdd<T extends TypedArray>(x: T, a: T | number, b: T | number, out?: T): T {
   const dtype = dtypeOf(x);

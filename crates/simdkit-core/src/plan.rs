@@ -77,6 +77,9 @@ pub enum Step {
     },
     /// Rounds each element to the nearest integer, or toward positive infinity for a tie.
     Round,
+    /// Replaces each element with its absolute value. The step returns the lowest value of a
+    /// signed integer type unchanged.
+    Abs,
     /// Rearranges the bytes within each group of `order.len()` bytes.
     Shuffle {
         order: Vec<u8>,
@@ -603,7 +606,7 @@ impl Checker<'_> {
 
                 self.value(value)?
             }
-            Step::Round => {}
+            Step::Round | Step::Abs => {}
             Step::MulAdd { a, b } => {
                 self.value(a)?;
                 self.value(b)?;

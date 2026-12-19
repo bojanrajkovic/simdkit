@@ -755,3 +755,32 @@ fn plan_new_rejects_a_divide_step_on_integer_elements() {
         }
     ));
 }
+
+#[test]
+fn abs_returns_the_lowest_signed_integer_unchanged_and_clears_the_sign_bit_of_a_float() {
+    let spec = |dtype: &str| {
+        json!({
+            "source": {"from": "load", "dtype": dtype},
+            "steps": [{"op": "abs"}],
+            "sink": {"to": "store"},
+            "args": 0,
+            "inputs": [],
+            "masks": 0,
+        })
+    };
+
+    let signed: [i8; 5] = [-128, -127, -1, 0, 127];
+    let found: Vec<i8> = values(&run(&mut plan(spec("i8")), bytes(&signed), &[], &[], 1));
+    assert_eq!(found, [-128, 127, 1, 0, 127]);
+
+    let unsigned: [u16; 3] = [0, 40_000, 65_535];
+    let found: Vec<u16> = values(&run(&mut plan(spec("u16")), bytes(&unsigned), &[], &[], 2));
+    assert_eq!(found, unsigned);
+
+    let floats: [f64; 4] = [-0.0, -2.5, f64::NEG_INFINITY, f64::NAN];
+    let found: Vec<f64> = values(&run(&mut plan(spec("f64")), bytes(&floats), &[], &[], 8));
+    assert_eq!(found[0].to_bits(), 0.0f64.to_bits());
+    assert_eq!(found[1], 2.5);
+    assert_eq!(found[2], f64::INFINITY);
+    assert!(found[3].is_nan());
+}

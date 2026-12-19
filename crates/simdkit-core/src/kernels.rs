@@ -247,6 +247,14 @@ pub fn round<S: Simd, T: Element>(data: &mut [T]) {
     }
 }
 
+/// Replaces each element with its absolute value.
+#[with_simd]
+pub fn abs<S: Simd, T: Element>(data: &mut [T]) {
+    for value in data {
+        *value = value.abs();
+    }
+}
+
 /// Reverses the byte order of each element.
 #[with_simd]
 pub fn swap_bytes<S: Simd, T: Element>(data: &mut [T]) {

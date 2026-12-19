@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { add, bitAnd, bitOr, bitXor, div, maximum, mul, mulAdd, round } from "../src/arith.ts";
+import { abs, add, bitAnd, bitOr, bitXor, div, maximum, mul, mulAdd, round } from "../src/arith.ts";
 import { between, gt, isNaN } from "../src/compare.ts";
 import { byteSwap, cast, shuffle } from "../src/convert.ts";
 import { clmulFold } from "../src/gf2.ts";
@@ -108,6 +108,17 @@ test("select and compact read a mask of packed bits", () => {
 
   assert.deepEqual(select(a, mask, -1), new Int32Array([-1, 20, 30, 40]));
   assert.deepEqual(compact(a, mask), new Int32Array([20, 30, 40]));
+});
+
+test("abs returns the lowest signed integer unchanged and returns 0 for -0", () => {
+  assert.deepEqual(abs(new Int16Array([-32_768, -5, 0, 7])), new Int16Array([-32_768, 5, 0, 7]));
+  assert.deepEqual(abs(new Uint8Array([0, 200])), new Uint8Array([0, 200]));
+
+  const floats = abs(new Float64Array([-0, -1.5, Number.NaN]));
+
+  assert.ok(Object.is(floats[0], 0));
+  assert.equal(floats[1], 1.5);
+  assert.ok(Number.isNaN(floats[2]));
 });
 
 test("bitwise functions combine the bits of integers and reject floats", () => {

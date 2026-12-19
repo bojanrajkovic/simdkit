@@ -109,6 +109,10 @@ pub trait Element: Pod + PartialOrd + Send + Sync {
     /// JavaScript's `Math.round` does. A zero result has the sign of `self`. The integer
     /// implementations return `self`.
     fn round(self) -> Self;
+    /// Returns the absolute value. The signed integer implementations return the type's lowest
+    /// value unchanged, because its negation overflows. The unsigned implementations return
+    /// `self`.
+    fn abs(self) -> Self;
     /// Returns `self * a + b`. A float rounds after the multiply and again after the add, as
     /// JavaScript does.
     fn mul_add(self, a: Self, b: Self) -> Self;
@@ -184,6 +188,11 @@ macro_rules! impl_element {
                 self
             }
             #[inline(always)]
+            #[allow(unused_comparisons)]
+            fn abs(self) -> Self {
+                if self < 0 { (0 as $ty).wrapping_sub(self) } else { self }
+            }
+            #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {
                 self.wrapping_mul(a).wrapping_add(b)
             }
@@ -254,6 +263,10 @@ macro_rules! impl_element {
                 let rounded = if self - floor >= 0.5 { floor + 1.0 } else { floor };
 
                 rounded.copysign(self)
+            }
+            #[inline(always)]
+            fn abs(self) -> Self {
+                <$ty>::abs(self)
             }
             #[inline(always)]
             fn mul_add(self, a: Self, b: Self) -> Self {
