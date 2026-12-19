@@ -11,10 +11,19 @@ import { input } from "./plan.ts";
 import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
 
 /** Keeps the elements where `mask` is set, and replaces the others with `otherwise`. */
-export function select<T extends TypedArray>(a: T, mask: Uint8Array, otherwise: T | number, out?: T): T {
+export function select<T extends TypedArray>(
+  a: T,
+  mask: Uint8Array,
+  otherwise: T | number,
+  out?: T,
+): T {
   const dtype = dtypeOf(a);
   const plan = cached(`select ${dtype} ${typeof otherwise}`, () =>
-    stream(dtype).loadMask(input("mask")).as("mask").select("mask", operand("otherwise", otherwise)).store(),
+    stream(dtype)
+      .loadMask(input("mask"))
+      .as("mask")
+      .select("mask", operand("otherwise", otherwise))
+      .store(),
   );
 
   return plan.run(a, { mask, otherwise }, out) as T;

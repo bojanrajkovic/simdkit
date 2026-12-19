@@ -14,7 +14,9 @@ import { cached, dtypeOf, operand, stream, type TypedArray } from "./lift.ts";
 function arith(op: "add" | "sub" | "mul" | "minimum" | "maximum") {
   return <T extends TypedArray>(a: T, b: T | number, out?: T): T => {
     const dtype = dtypeOf(a);
-    const plan = cached(`${op} ${dtype} ${typeof b}`, () => stream(dtype)[op](operand("b", b)).store());
+    const plan = cached(`${op} ${dtype} ${typeof b}`, () =>
+      stream(dtype)[op](operand("b", b)).store(),
+    );
 
     return plan.run(a, { b }, out) as T;
   };

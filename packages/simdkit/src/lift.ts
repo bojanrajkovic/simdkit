@@ -19,7 +19,8 @@ const DTYPES: Record<string, DType> = {
 
 /** Returns the element type of a typed array. A subclass such as `Buffer` has its parent's type. */
 export function dtypeOf(array: TypedArray): DType {
-  const dtype = DTYPES[(array as { [Symbol.toStringTag]?: string } | null)?.[Symbol.toStringTag] ?? ""];
+  const dtype =
+    DTYPES[(array as { [Symbol.toStringTag]?: string } | null)?.[Symbol.toStringTag] ?? ""];
 
   if (dtype === undefined) {
     throw new TypeError("expected a typed array with a supported element type");

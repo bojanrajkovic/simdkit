@@ -33,7 +33,10 @@ test("a function throws TypeError when its arrays have different types", () => {
   assert.throws(() => add(new Float64Array(2), new Float32Array(4) as never), TypeError);
   assert.throws(() => add(new Float64Array(2), 1, new Float32Array(4) as never), TypeError);
   assert.throws(() => add([1, 2] as never, 1), TypeError);
-  assert.throws(() => add(new BigInt64Array(2), 1n as never), /`b` must be a number or a typed array/);
+  assert.throws(
+    () => add(new BigInt64Array(2), 1n as never),
+    /`b` must be a number or a typed array/,
+  );
   assert.throws(() => clmulFold(new Float64Array(2) as never, [5n, 9n]), TypeError);
 });
 

@@ -40,6 +40,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
       - run: pnpm --filter simdkit build
       - run: pnpm --filter simdkit typecheck
       - run: pnpm --filter simdkit test

@@ -307,9 +307,14 @@ class Runner {
       block[index] = value;
     }
 
-    const inputs = this.#inputs.map(({ name, dtype }) => typed(args[name], dtype, `side input "${name}"`));
+    const inputs = this.#inputs.map(({ name, dtype }) =>
+      typed(args[name], dtype, `side input "${name}"`),
+    );
     const mode = this.#mode;
-    const given = (mode === "arrays" ? (out ?? {}) : { out }) as Record<string, TypedArray | undefined>;
+    const given = (mode === "arrays" ? (out ?? {}) : { out }) as Record<
+      string,
+      TypedArray | undefined
+    >;
     let sizes: number[] | undefined;
     const outputs = this.#outs.map(({ name, dtype }, index) => {
       // A reducer can have the name of an inherited property, such as "constructor".
@@ -325,9 +330,9 @@ class Runner {
 
       sizes ??= this.#native.shape(input.byteLength, block);
 
-      const Array = ARRAYS[dtype];
+      const Typed = ARRAYS[dtype];
 
-      return new Array(sizes[index + 1]! / Array.BYTES_PER_ELEMENT);
+      return new Typed(sizes[index + 1]! / Typed.BYTES_PER_ELEMENT);
     });
 
     const written = this.#native.run(input, block, inputs, outputs);
@@ -344,7 +349,10 @@ class Runner {
     }
 
     return Object.fromEntries(
-      this.#outs.map(({ name, width = 1 }, index) => [name, trim(outputs[index]!, written * width)]),
+      this.#outs.map(({ name, width = 1 }, index) => [
+        name,
+        trim(outputs[index]!, written * width),
+      ]),
     );
   }
 }
@@ -553,16 +561,19 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
    * plan reads, and it can overwrite the part of the output after the elements it kept.
    */
   compact(mask: M) {
-    return this.#step<D, A, I, M>((draft) =>
-      draft.step({ op: "compact", mask: draft.mask(mask) }),
-    );
+    return this.#step<D, A, I, M>((draft) => draft.step({ op: "compact", mask: draft.mask(mask) }));
   }
 
   /** Writes the elements to a typed array. */
   store(options: ByteOrder = {}): Plan<In, RunArgs<A, I>, Arrays[D]> {
     const state = this.#state;
 
-    return compile(state, { to: "store", ...options }, [{ name: "out", dtype: state.dtype }], "array");
+    return compile(
+      state,
+      { to: "store", ...options },
+      [{ name: "out", dtype: state.dtype }],
+      "array",
+    );
   }
 
   /**
@@ -583,7 +594,12 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
   storeMask(mask: M): Plan<In, RunArgs<A, I>, Uint8Array> {
     const draft = new Draft(this.#state);
 
-    return compile(this.#state, { to: "storeMask", mask: draft.mask(mask) }, [{ name: "out", dtype: "u8" }], "bits");
+    return compile(
+      this.#state,
+      { to: "storeMask", mask: draft.mask(mask) },
+      [{ name: "out", dtype: "u8" }],
+      "bits",
+    );
   }
 
   /**

@@ -161,6 +161,8 @@ cargo test
 cargo bench
 pnpm --filter simdkit build
 pnpm --filter simdkit test
+pnpm format
+pnpm lint
 ```
 
 Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test` and

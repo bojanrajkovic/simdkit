@@ -17,7 +17,10 @@ const records = new Uint8Array(new Int16Array([0, 10, -20, 30000, 0, 40, 50, -60
 const layout = { every: 8, at: 2, count: 3, low: -100, high: 100, scale: 0.5 };
 
 test("a run without out allocates an array of the exact size", () => {
-  assert.deepEqual(decode.run(records, layout), new Float64Array([6.5, -8.5, NaN, 21.5, 26.5, -28.5]));
+  assert.deepEqual(
+    decode.run(records, layout),
+    new Float64Array([6.5, -8.5, NaN, 21.5, 26.5, -28.5]),
+  );
 });
 
 test("a run with a longer out returns the written part of it", () => {
@@ -40,8 +43,10 @@ test("a run throws RangeError when out is too short", () => {
 });
 
 test("a run throws TypeError when an argument is missing", () => {
+  const withoutScale = { every: 8, at: 2, count: 3, low: 0, high: 1 };
+
   // @ts-expect-error The run needs `scale`.
-  assert.throws(() => decode.run(records, { every: 8, at: 2, count: 3, low: 0, high: 1 }), TypeError);
+  assert.throws(() => decode.run(records, withoutScale), TypeError);
 });
 
 test("a run throws TypeError for an array backed by a SharedArrayBuffer", () => {
@@ -78,7 +83,12 @@ test("reduce returns one array for each reducer, with one value for each window"
     .gt(25)
     .as("big")
     .per("window")
-    .reduce({ low: "min", high: "max", anyBig: { any: "big" }, bigSum: { kind: "sum", where: "big" } });
+    .reduce({
+      low: "min",
+      high: "max",
+      anyBig: { any: "big" },
+      bigSum: { kind: "sum", where: "big" },
+    });
   const result = ranges.run(new Int32Array([5, 1, 9, 30, 20, 7, 3]), { window: 3 });
 
   assert.deepEqual(result, {
@@ -90,7 +100,9 @@ test("reduce returns one array for each reducer, with one value for each window"
 });
 
 test("a reducer can have the name of an inherited property", () => {
-  const total = plan().load("u8").reduce({ constructor: "sum" as const });
+  const total = plan()
+    .load("u8")
+    .reduce({ constructor: "sum" as const });
 
   assert.deepEqual(total.run(new Uint8Array([1, 2, 3]), {}), { constructor: new Uint8Array([6]) });
 });
@@ -107,7 +119,14 @@ test("a name can't be both a number and a side input", () => {
 });
 
 test("compact returns only the kept elements", () => {
-  const dropNaN = plan().load("f64").isNaN().as("nan").not("nan").as("kept").compact("kept").store();
+  const dropNaN = plan()
+    .load("f64")
+    .isNaN()
+    .as("nan")
+    .not("nan")
+    .as("kept")
+    .compact("kept")
+    .store();
 
   assert.deepEqual(dropNaN.run(new Float64Array([1, NaN, 3, NaN]), {}), new Float64Array([1, 3]));
 });
@@ -118,7 +137,11 @@ test("a stored mask loads back as a side input", () => {
   const kept = plan().load("u16").loadMask(input("small")).as("small").select("small", 0).store();
 
   assert.deepEqual(bits, new Uint8Array([0b0101]));
-  assert.equal(plan().load("u16").lt(100).as("small").storeMask("small").run(data, {}, new Uint8Array(9)).length, 1);
+  assert.equal(
+    plan().load("u16").lt(100).as("small").storeMask("small").run(data, {}, new Uint8Array(9))
+      .length,
+    1,
+  );
   assert.deepEqual(kept.run(data, { small: bits }), new Uint16Array([5, 0, 50, 0]));
 });
 
@@ -185,5 +208,8 @@ test("crc16 of the bytes that clmulFold wrote matches the CRC of the whole messa
 
   assert.equal(crc16(new TextEncoder().encode("123456789"), 0xffff), 0x29b1);
   assert.equal(folded.length, 16);
-  assert.equal(crc16(message.subarray(blocks.length), crc16(folded)) ^ initial, crc16(message, 0xffff));
+  assert.equal(
+    crc16(message.subarray(blocks.length), crc16(folded)) ^ initial,
+    crc16(message, 0xffff),
+  );
 });

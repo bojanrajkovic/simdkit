@@ -10,7 +10,10 @@ test("fillPattern repeats the pattern and cuts the last copy short", () => {
 });
 
 test("fillPattern uses the start of a pattern that is longer than out", () => {
-  assert.deepEqual(fillPattern(new Float64Array(2), new Float64Array([1.5, 2.5, 3.5])), new Float64Array([1.5, 2.5]));
+  assert.deepEqual(
+    fillPattern(new Float64Array(2), new Float64Array([1.5, 2.5, 3.5])),
+    new Float64Array([1.5, 2.5]),
+  );
 });
 
 test("fillPattern throws RangeError for an empty pattern", () => {

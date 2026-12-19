@@ -28,7 +28,9 @@ export function cast<D extends DType>(a: TypedArray, to: D, out?: Arrays[D]): Ar
  */
 export function shuffle<T extends TypedArray>(a: T, order: readonly number[], out?: T): T {
   const dtype = dtypeOf(a);
-  const plan = cached(`shuffle ${dtype} ${order.join()}`, () => stream(dtype).shuffle(order).store());
+  const plan = cached(`shuffle ${dtype} ${order.join()}`, () =>
+    stream(dtype).shuffle(order).store(),
+  );
 
   return plan.run(a, {}, out) as T;
 }

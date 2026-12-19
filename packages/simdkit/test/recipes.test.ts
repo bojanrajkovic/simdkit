@@ -109,7 +109,10 @@ const bits = plan().load("u8").gt(0).as("keep").storeMask("keep");
 const compact = plan().load("u16").loadMask(input("keep")).as("keep").compact("keep").store();
 
 function copyRows(columns: readonly [Float64Array, Float64Array]): Uint8Array {
-  const out = fillPattern(new Uint8Array(columns[0].length * ROW_BYTES), new Uint8Array(template.buffer));
+  const out = fillPattern(
+    new Uint8Array(columns[0].length * ROW_BYTES),
+    new Uint8Array(template.buffer),
+  );
   const keep = new Uint8Array(out.length / 2).fill(1);
 
   for (const [index, column] of columns.entries()) {

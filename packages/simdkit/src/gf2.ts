@@ -11,12 +11,18 @@ import { cached, dtypeOf, stream } from "./lift.ts";
  * `clmulFold` writes the result to `out` when the caller passes one, and allocates the result
  * otherwise.
  */
-export function clmulFold(bytes: Uint8Array, k: readonly [bigint, bigint], out?: Uint8Array): Uint8Array {
+export function clmulFold(
+  bytes: Uint8Array,
+  k: readonly [bigint, bigint],
+  out?: Uint8Array,
+): Uint8Array {
   if (dtypeOf(bytes) !== "u8") {
     throw new TypeError("`bytes` must be a Uint8Array");
   }
 
-  const plan = cached(`clmulFold ${k.join()}`, () => stream("u8").reduce({ out: { clmulFold: k } }));
+  const plan = cached(`clmulFold ${k.join()}`, () =>
+    stream("u8").reduce({ out: { clmulFold: k } }),
+  );
 
   return (plan.run(bytes, {}, out === undefined ? undefined : { out }) as { out: Uint8Array }).out;
 }
