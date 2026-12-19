@@ -53,13 +53,15 @@
     "dist",
     "native.js",
     "native.d.ts",
-    "*.node"
+    "*.node",
+    "LICENSE-*"
   ],
   "napi": {
     "binaryName": "simdkit"
   },
   "scripts": {
     "build": "pnpm build:native && tsc",
+    "prepack": "cp ../../LICENSE-MIT ../../LICENSE-APACHE ../../README.md .",
     "build:native": "napi build --release --platform --esm --manifest-path ../../crates/simdkit-node/Cargo.toml --output-dir . --js native.js --dts native.d.ts",
     "test": "node --test",
     "typecheck": "tsc --noEmit -p tsconfig.test.json"
