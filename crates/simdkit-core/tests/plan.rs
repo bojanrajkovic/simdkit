@@ -127,7 +127,10 @@ proptest! {
     }
 
     #[test]
-    fn compact_keeps_the_masked_elements(data in prop::collection::vec(any::<f32>(), 0..3000)) {
+    fn compact_keeps_the_masked_elements(
+        // One element in ten is NaN, so some groups of 8 keep every element and some don't.
+        data in prop::collection::vec(prop_oneof![9 => -1e6f32..1e6, 1 => Just(f32::NAN)], 0..3000),
+    ) {
         let mut plan = plan(json!({
             "source": {"from": "load", "dtype": "f32"},
             "steps": [
@@ -179,7 +182,9 @@ proptest! {
     }
 
     #[test]
-    fn stored_runs_load_back(count in 1usize..30, at in 0usize..5, pad in 0usize..5, records in 0usize..150) {
+    fn stored_runs_load_back(count in prop_oneof![Just(1usize), 1usize..30], at in 0usize..5, pad in 0usize..5, records in 0usize..150) {
+        // Runs of one element take their own loop, so give them enough records to span chunks.
+        let records = if count == 1 { records * 20 } else { records };
         let data: Vec<f64> = (0..count * records).map(|i| i as f64 * 1.5).collect();
         let args = [(at + count * 8 + pad) as f64, at as f64, count as f64];
         let runs = json!({"every": 0, "at": 1, "count": 2});

@@ -771,6 +771,35 @@ impl Plan {
                     let layout = sizes.sink.expect("a StoreRuns sink has a layout");
                     let mut stored = 0;
 
+                    // Runs of one element are common, because that's how a plan writes a column of
+                    // values into rows. This loop copies each element with a size known at compile
+                    // time. The loop below calls `memcpy` for each run.
+                    if layout.count == 1 && len > 0 {
+                        let out = &mut *io.outputs[0];
+                        let first = writing.record * layout.every + layout.at;
+                        let needed = first + (len - 1) * layout.every + size;
+
+                        if needed > out.len() {
+                            return Err(RunError::OutputTooShort {
+                                index: 0,
+                                needed,
+                                found: out.len(),
+                            });
+                        }
+
+                        with_type!(dtype, T => {
+                            for (index, value) in stream.get::<T>(len).iter().enumerate() {
+                                let to = first + index * layout.every;
+
+                                out[to..to + size_of::<T>()]
+                                    .copy_from_slice(bytemuck::bytes_of(value));
+                            }
+                        });
+
+                        writing.record += len;
+                        stored = len;
+                    }
+
                     while stored < len {
                         let (to, count) = writing.take(layout, size, len - stored);
                         // A plan with a compact step can end partway through a run, so the

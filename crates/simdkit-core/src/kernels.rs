@@ -243,24 +243,39 @@ pub fn mask_not<S: Simd>(a: &[u8], out: &mut [u8]) {
 
 /// Packs a mask into bits, lowest bit first. `bits` needs one byte for every 8 mask bytes,
 /// rounded up.
-#[with_simd]
-pub fn pack_bits<S: Simd>(mask: &[u8], bits: &mut [u8]) {
-    for (group, out) in mask.chunks(8).zip(bits) {
-        let mut byte = 0u8;
+pub fn pack_bits(mask: &[u8], bits: &mut [u8]) {
+    let (groups, rest) = mask.as_chunks::<8>();
 
-        for (index, &set) in group.iter().enumerate() {
-            byte |= (set & 1) << index;
-        }
+    for (group, out) in groups.iter().zip(bits.iter_mut()) {
+        // The multiply moves the low bit of byte `i` to bit `56 + i`.
+        let low_bits = u64::from_le_bytes(*group) & 0x0101_0101_0101_0101;
 
-        *out = byte;
+        *out = (low_bits.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+    }
+
+    if let Some(out) = bits.get_mut(groups.len()).filter(|_| !rest.is_empty()) {
+        *out = rest
+            .iter()
+            .enumerate()
+            .fold(0, |byte, (index, set)| byte | (set & 1) << index);
     }
 }
 
 /// Unpacks bits, lowest bit first, into a mask. This is the inverse of [`pack_bits`].
-#[with_simd]
-pub fn unpack_bits<S: Simd>(bits: &[u8], mask: &mut [u8]) {
-    for (group, &byte) in mask.chunks_mut(8).zip(bits) {
-        for (index, set) in group.iter_mut().enumerate() {
+pub fn unpack_bits(bits: &[u8], mask: &mut [u8]) {
+    let (groups, rest) = mask.as_chunks_mut::<8>();
+
+    for (group, &byte) in groups.iter_mut().zip(bits) {
+        // The multiply copies the byte 8 times, and the AND keeps bit `i` of copy `i`.
+        let spread = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+        // Adding 0x7F carries into the top bit of every byte that isn't 0.
+        let top_bits = ((spread + 0x7F7F_7F7F_7F7F_7F7F) | spread) & 0x8080_8080_8080_8080;
+
+        *group = ((top_bits >> 7) * 0xFF).to_le_bytes();
+    }
+
+    if let Some(&byte) = bits.get(groups.len()) {
+        for (index, set) in rest.iter_mut().enumerate() {
             *set = if byte >> index & 1 == 1 { 0xFF } else { 0 };
         }
     }
@@ -268,12 +283,29 @@ pub fn unpack_bits<S: Simd>(bits: &[u8], mask: &mut [u8]) {
 
 /// Keeps the elements whose mask byte is set. It moves them to the front of `data` in their
 /// original order, and returns how many it kept.
-// shortcut: this loop moves one element per iteration. Replace it with vpcompress and lookup-table
-// shuffles when a benchmark needs the speed.
+// shortcut: `compact` moves one element per iteration through any group of 8 that drops an
+// element. Replace it with vpcompress and lookup-table shuffles when a benchmark needs the speed.
 pub fn compact<T: Element>(data: &mut [T], mask: &[u8]) -> usize {
+    let len = data.len().min(mask.len());
+    let (groups, _) = mask[..len].as_chunks::<8>();
     let mut kept = 0;
 
-    for index in 0..data.len().min(mask.len()) {
+    for (group, keeps) in groups.iter().enumerate() {
+        let from = group * 8;
+
+        // A group that keeps every element moves as one block.
+        if u64::from_ne_bytes(*keeps) == u64::MAX {
+            data.copy_within(from..from + 8, kept);
+            kept += 8;
+        } else {
+            for (lane, keep) in keeps.iter().enumerate() {
+                data[kept] = data[from + lane];
+                kept += usize::from(*keep != 0);
+            }
+        }
+    }
+
+    for index in groups.len() * 8..len {
         data[kept] = data[index];
         kept += usize::from(mask[index] != 0);
     }
