@@ -63,6 +63,25 @@ fn bench(c: &mut Criterion) {
         });
     }
 
+    let mut words: Vec<u16> = (0..CHUNK as u16).collect();
+
+    for dropped in [0, 1, 30] {
+        // A fixed pseudo-random sequence chooses the elements to drop.
+        let keeps: Vec<u8> = (0..CHUNK as u32)
+            .map(|i| {
+                if i.wrapping_mul(2_654_435_761) % 100 < dropped {
+                    0
+                } else {
+                    0xFF
+                }
+            })
+            .collect();
+
+        group.bench_function(format!("compact u16, {dropped}% dropped"), |b| {
+            b.iter(|| kernels::compact(black_box(&mut words[..]), &keeps))
+        });
+    }
+
     group.finish();
 }
 

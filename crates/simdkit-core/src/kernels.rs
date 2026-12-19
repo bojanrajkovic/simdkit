@@ -372,7 +372,9 @@ pub fn unpack_bits(bits: &[u8], mask: &mut [u8]) {
 /// Keeps the elements whose mask byte is set. It moves them to the front of `data` in their
 /// original order, and returns how many it kept.
 // shortcut: `compact` moves one element per iteration through any group of 8 that drops an
-// element. Replace it with vpcompress and lookup-table shuffles when a benchmark needs the speed.
+// element. A scalar loop that reads element positions from a lookup table is slower than this
+// loop. Use vpcompress or a byte shuffle with a lookup table when a benchmark shows that `compact`
+// is too slow.
 pub fn compact<T: Element>(data: &mut [T], mask: &[u8]) -> usize {
     let len = data.len().min(mask.len());
     let (groups, _) = mask[..len].as_chunks::<8>();
