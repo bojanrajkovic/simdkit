@@ -114,18 +114,71 @@ impl Reduce {
     }
 }
 
-#[inline(always)]
-fn map<T: Element, A: Operand<T>>(data: &mut [T], other: A, f: impl Fn(T, T) -> T) {
-    let other = other.first(data.len());
+/// The elements that a kernel changes: a slice that the kernel updates in place, or a [`Moved`]
+/// pair of slices.
+pub trait Lane<T: Copy>: Sized {
+    /// Returns the number of elements.
+    fn count(&self) -> usize;
+    /// Sets each element to `f(index, value)`, where `value` is the element before the change.
+    fn update(self, f: impl FnMut(usize, T) -> T);
+    /// Sets each element to `f(index, value, other)`, where `other` is the element of `with` at
+    /// the same index. `with` must have at least `count()` elements.
+    fn update_with<U: Copy>(self, with: &[U], f: impl FnMut(usize, T, U) -> T);
+}
 
-    for (index, value) in data.iter_mut().enumerate() {
-        *value = f(*value, other.at(index));
+impl<T: Copy> Lane<T> for &mut [T] {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        self.len()
     }
+    #[inline(always)]
+    fn update(self, mut f: impl FnMut(usize, T) -> T) {
+        for (index, value) in self.iter_mut().enumerate() {
+            *value = f(index, *value);
+        }
+    }
+    #[inline(always)]
+    fn update_with<U: Copy>(self, with: &[U], mut f: impl FnMut(usize, T, U) -> T) {
+        for (index, (value, &other)) in self.iter_mut().zip(with).enumerate() {
+            *value = f(index, *value, other);
+        }
+    }
+}
+
+/// Reads each element from the first slice and writes the changed element to the second, so a
+/// kernel can move a chunk from the caller's input to the output while it runs a step. The
+/// slices must have the same length.
+pub struct Moved<'a, T>(pub &'a [T], pub &'a mut [T]);
+
+impl<T: Copy> Lane<T> for Moved<'_, T> {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+    #[inline(always)]
+    fn update(self, mut f: impl FnMut(usize, T) -> T) {
+        for (index, (&value, to)) in self.0.iter().zip(self.1).enumerate() {
+            *to = f(index, value);
+        }
+    }
+    #[inline(always)]
+    fn update_with<U: Copy>(self, with: &[U], mut f: impl FnMut(usize, T, U) -> T) {
+        for (index, ((&value, to), &other)) in self.0.iter().zip(self.1).zip(with).enumerate() {
+            *to = f(index, value, other);
+        }
+    }
+}
+
+#[inline(always)]
+fn map<T: Element, D: Lane<T>, A: Operand<T>>(data: D, other: A, f: impl Fn(T, T) -> T) {
+    let other = other.first(data.count());
+
+    data.update(|index, value| f(value, other.at(index)));
 }
 
 /// Replaces each element `x` with `x op other`.
 #[with_simd]
-pub fn arith<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], op: Arith, other: A) {
+pub fn arith<S: Simd, T: Element, D: Lane<T>, A: Operand<T>>(data: D, op: Arith, other: A) {
     match op {
         Arith::Add => map(data, other, T::add),
         Arith::Sub => map(data, other, T::sub),
@@ -143,12 +196,10 @@ pub fn arith<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], op: Arith, othe
 
 /// Replaces each element `x` with `x * a + b`.
 #[with_simd]
-pub fn mul_add<S: Simd, T: Element, A: Operand<T>, B: Operand<T>>(data: &mut [T], a: A, b: B) {
-    let (a, b) = (a.first(data.len()), b.first(data.len()));
+pub fn mul_add<S: Simd, T: Element, D: Lane<T>, A: Operand<T>, B: Operand<T>>(data: D, a: A, b: B) {
+    let (a, b) = (a.first(data.count()), b.first(data.count()));
 
-    for (index, value) in data.iter_mut().enumerate() {
-        *value = value.mul_add(a.at(index), b.at(index));
-    }
+    data.update(|index, value| value.mul_add(a.at(index), b.at(index)));
 }
 
 /// Converts each element of `from` and writes it to `to`.
@@ -178,33 +229,27 @@ pub enum Keep<'a, T> {
 /// Sets each element `x` to `(x + a) * m + c`, where `terms` is `[a, m, c]`. With `keep`, it
 /// then replaces every element outside `keep` with `otherwise`.
 #[with_simd]
-pub fn scale<S: Simd, T: Element>(data: &mut [T], terms: [T; 3], keep: Option<Keep<'_, T>>) {
+pub fn scale<S: Simd, T: Element, D: Lane<T>>(data: D, terms: [T; 3], keep: Option<Keep<'_, T>>) {
     match keep {
-        None => {
-            for value in data {
-                *value = affine(*value, terms);
-            }
-        }
+        None => data.update(|_, value| affine(value, terms)),
         Some(Keep::Mask(mask, otherwise)) => {
-            for (value, &keep) in data.iter_mut().zip(mask) {
-                *value = affine(*value, terms).pick(otherwise, keep);
-            }
+            data.update_with(mask, |_, value, keep| {
+                affine(value, terms).pick(otherwise, keep)
+            });
         }
         Some(Keep::Range {
             low,
             high,
             otherwise,
-        }) => {
-            for value in data {
-                let (x, scaled) = (*value, affine(*value, terms));
+        }) => data.update(|_, x| {
+            let scaled = affine(x, terms);
 
-                *value = if low <= x && x <= high {
-                    scaled
-                } else {
-                    otherwise
-                };
+            if low <= x && x <= high {
+                scaled
+            } else {
+                otherwise
             }
-        }
+        }),
     }
 }
 
@@ -249,18 +294,14 @@ pub fn cast_scale<S: Simd, A: Element + CastTo<B>, B: Element>(
 
 /// Rounds each element to the nearest integer, or toward positive infinity for a tie.
 #[with_simd]
-pub fn round<S: Simd, T: Element>(data: &mut [T]) {
-    for value in data {
-        *value = value.round();
-    }
+pub fn round<S: Simd, T: Element, D: Lane<T>>(data: D) {
+    data.update(|_, value| value.round());
 }
 
 /// Replaces each element with its absolute value.
 #[with_simd]
-pub fn abs<S: Simd, T: Element>(data: &mut [T]) {
-    for value in data {
-        *value = value.abs();
-    }
+pub fn abs<S: Simd, T: Element, D: Lane<T>>(data: D) {
+    data.update(|_, value| value.abs());
 }
 
 /// Reverses the byte order of each element.
@@ -318,16 +359,16 @@ macro_rules! shuffle_words {
             *shift = 8 * u32::from(from);
         }
 
-        for group in $data.as_chunks_mut::<$n>().0 {
-            let old = <$word>::from_le_bytes(*group);
+        $data.update(|_, group: [u8; $n]| {
+            let old = <$word>::from_le_bytes(group);
             let mut new: $word = 0;
 
             for (to, shift) in shifts.iter().enumerate() {
                 new |= ((old >> shift) & 0xFF) << (8 * to);
             }
 
-            *group = new.to_le_bytes();
-        }
+            new.to_le_bytes()
+        });
     }};
 }
 
@@ -337,21 +378,45 @@ macro_rules! shuffle_words {
 #[with_simd]
 pub fn shuffle<S: Simd>(data: &mut [u8], order: &[u8]) {
     match order.len() {
-        2 => shuffle_words!(data, order, u16, 2),
-        4 => shuffle_words!(data, order, u32, 4),
-        8 => shuffle_words!(data, order, u64, 8),
+        2 => shuffle_words!(data.as_chunks_mut::<2>().0, order, u16, 2),
+        4 => shuffle_words!(data.as_chunks_mut::<4>().0, order, u32, 4),
+        8 => shuffle_words!(data.as_chunks_mut::<8>().0, order, u64, 8),
         // shortcut: this loop moves one byte at a time. A 16-byte group uses it because the
         // compiler doesn't vectorize shifts of a `u128`. Use pshufb and TBL when a benchmark needs
         // the speed.
-        _ => {
-            for group in data.chunks_exact_mut(order.len()) {
-                let mut old = [0u8; 16];
-                old[..group.len()].copy_from_slice(group);
+        _ => shuffle_bytes(data, order),
+    }
+}
 
-                for (byte, &from) in group.iter_mut().zip(order) {
-                    *byte = old[usize::from(from)];
-                }
-            }
+/// Rearranges the bytes within each group by `order`, as in [`shuffle`], but reads each group
+/// from `from` and writes it to `to`. The slices must have the same length, and that length must
+/// be a multiple of `order.len()`.
+#[with_simd]
+pub fn shuffle_from<S: Simd>(from: &[u8], to: &mut [u8], order: &[u8]) {
+    macro_rules! moved {
+        ($n:literal) => {
+            Moved(from.as_chunks::<$n>().0, to.as_chunks_mut::<$n>().0)
+        };
+    }
+
+    match order.len() {
+        2 => shuffle_words!(moved!(2), order, u16, 2),
+        4 => shuffle_words!(moved!(4), order, u32, 4),
+        8 => shuffle_words!(moved!(8), order, u64, 8),
+        _ => {
+            to.copy_from_slice(from);
+            shuffle_bytes(to, order);
+        }
+    }
+}
+
+fn shuffle_bytes(data: &mut [u8], order: &[u8]) {
+    for group in data.chunks_exact_mut(order.len()) {
+        let mut old = [0u8; 16];
+        old[..group.len()].copy_from_slice(group);
+
+        for (byte, &from) in group.iter_mut().zip(order) {
+            *byte = old[usize::from(from)];
         }
     }
 }
@@ -404,12 +469,12 @@ pub fn is_nan<S: Simd, T: Element>(data: &[T], mask: &mut [u8]) {
 
 /// Keeps each element whose mask byte is set, and replaces the others with `otherwise`.
 #[with_simd]
-pub fn select<S: Simd, T: Element, A: Operand<T>>(data: &mut [T], mask: &[u8], otherwise: A) {
-    let otherwise = otherwise.first(data.len());
+pub fn select<S: Simd, T: Element, D: Lane<T>, A: Operand<T>>(data: D, mask: &[u8], otherwise: A) {
+    let otherwise = otherwise.first(data.count());
 
-    for (index, (value, &keep)) in data.iter_mut().zip(mask).enumerate() {
-        *value = value.pick(otherwise.at(index), keep);
-    }
+    data.update_with(mask, |index, value, keep| {
+        value.pick(otherwise.at(index), keep)
+    });
 }
 
 #[with_simd]

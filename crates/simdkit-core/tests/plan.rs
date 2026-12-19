@@ -914,3 +914,70 @@ proptest! {
         prop_assert_eq!(found, expected);
     }
 }
+
+proptest! {
+    #[test]
+    fn a_run_to_a_separate_output_matches_a_run_in_place(
+        data in prop::collection::vec(any::<f32>(), 0..3000),
+        first in 0usize..9,
+        then_abs: bool,
+        numbers in prop::array::uniform2(-1e3f32..1e3),
+    ) {
+        let (add, mul) = (
+            json!({"op": "arith", "kind": "add", "value": {"arg": 1}}),
+            json!({"op": "arith", "kind": "mul", "value": {"arg": 0}}),
+        );
+        let compare = json!({"op": "compare", "kind": "gt", "value": {"arg": 1}, "mask": 0});
+        let select = json!({"op": "select", "mask": 0, "otherwise": {"arg": 0}});
+        // The first step that writes to the chunk is a different kind in each list. In each of the
+        // last two lists, `Plan::new` merges steps into one `Scale` step.
+        let mut steps = match first {
+            0 => vec![add],
+            1 => vec![json!({"op": "arith", "kind": "mul", "value": {"input": 0}})],
+            2 => vec![json!({"op": "mulAdd", "a": {"arg": 0}, "b": {"input": 0}})],
+            3 => vec![json!({"op": "round"})],
+            4 => vec![json!({"op": "abs"})],
+            5 => vec![json!({"op": "shuffle", "order": [3, 2, 1, 0]})],
+            6 => vec![compare, select],
+            7 => vec![mul, add],
+            _ => vec![compare, mul, add, select],
+        };
+
+        if then_abs {
+            steps.push(json!({"op": "abs"}));
+        }
+
+        let mut plan = plan(json!({
+            "source": {"from": "load", "dtype": "f32"},
+            "steps": steps,
+            "sink": {"to": "store"},
+            "args": 2,
+            "inputs": ["f32"],
+            "masks": 1,
+        }));
+        let args = numbers.map(f64::from);
+        let side: Vec<f32> = data.iter().rev().copied().collect();
+        let separate = run(&mut plan, bytes(&data), &args, &[bytes(&side)], 4);
+
+        // The interpreter copies an input at an odd address to the output before the first step
+        // runs.
+        let mut shifted = vec![0u32; data.len() + 1];
+        let odd = &mut bytemuck::cast_slice_mut::<u32, u8>(&mut shifted)[1..][..data.len() * 4];
+
+        odd.copy_from_slice(bytes(&data));
+        prop_assert_eq!(&run(&mut plan, odd, &args, &[bytes(&side)], 4), &separate);
+
+        let mut in_place = data.clone();
+        let written = plan
+            .run(Io {
+                input: Input::Output(data.len() * 4),
+                args: &args,
+                inputs: &[bytes(&side)],
+                outputs: &mut [bytemuck::cast_slice_mut(&mut in_place)],
+            })
+            .unwrap();
+
+        prop_assert_eq!(written, data.len());
+        prop_assert_eq!(bytes(&in_place), &separate[..]);
+    }
+}

@@ -770,6 +770,26 @@ impl Plan {
             }
             Input::Output(_) => false,
         };
+        // A plan that loads each chunk straight into the output copies the chunk to the output
+        // before any step runs. When the first step that writes can read from one slice and write
+        // to another, that step reads the chunk from the input and writes its result to the
+        // output, and the interpreter skips the copy.
+        let moved = direct_load
+            && !big_endian
+            && matches!(io.input, Input::Bytes(bytes)
+                if (bytes.as_ptr() as usize).is_multiple_of(size))
+            && first_write.is_some_and(|index| {
+                matches!(
+                    spec.steps[index],
+                    Step::Scale { .. }
+                        | Step::Arith { .. }
+                        | Step::MulAdd { .. }
+                        | Step::Round
+                        | Step::Abs
+                        | Step::Shuffle { .. }
+                        | Step::Select { .. }
+                )
+            });
         let mut reading = Cursor::default();
         let mut writing = Cursor::default();
         let mut written = 0;
@@ -790,11 +810,11 @@ impl Plan {
 
         while at < sizes.elements {
             let most = (sizes.elements - at).min(CHUNK);
-            // The chunk's bytes in the input, or `None` once a cast has moved the chunk to a register
+            // The chunk's bytes in the input, or `None` once a step has moved the chunk to a register
             // or to the output.
             let mut source: Option<&[u8]> = None;
 
-            if let (true, Input::Bytes(bytes)) = (in_place, io.input) {
+            if let (true, Input::Bytes(bytes)) = (in_place || moved, io.input) {
                 let (from, count) = match sizes.source {
                     Some(layout) => reading.take(layout, size, most),
                     None => (at * size, most),
@@ -884,6 +904,31 @@ impl Plan {
                 };
             }
 
+            // Runs `$kernel` with `$data` bound to the chunk's elements, for a step that changes
+            // them. While the chunk is still in the input, `$data` is a `Moved` pair, so the kernel
+            // reads the input and writes the output. After that, the chunk is in the output.
+            macro_rules! change {
+                ($T:ty, $len:expr, $data:ident => $kernel:expr) => {
+                    match source.take() {
+                        Some(from) => {
+                            let out = &mut io.outputs[0][written * size..][..from.len()];
+                            let $data = kernels::Moved(
+                                bytemuck::cast_slice::<u8, $T>(from),
+                                bytemuck::cast_slice_mut::<u8, $T>(&mut *out),
+                            );
+
+                            $kernel;
+                            home = Some(out);
+                        }
+                        None => {
+                            let $data = data!($T, $len);
+
+                            $kernel;
+                        }
+                    }
+                };
+            }
+
             // Returns the chunk's elements for a step that only reads them.
             macro_rules! read {
                 ($T:ty, $len:expr) => {
@@ -954,33 +999,39 @@ impl Plan {
                         dtype = to;
                     }
                     Step::Scale { affine, keep, .. } => with_type!(dtype, T => {
-                        kernels::scale::<T>(
-                            data!(T, len),
+                        change!(T, len, data => kernels::scale::<T, _>(
+                            data,
                             chunk.affine(affine),
                             chunk.keep::<T, T>(keep, masks),
-                        );
+                        ));
                     }),
                     Step::Arith { kind, value } => with_type!(dtype, T => {
-                        let data = data!(T, len);
-
                         with_operand!(chunk.operand_for::<T>(kind, value, side_a), other => {
-                            kernels::arith(data, kind, other);
+                            change!(T, len, data => kernels::arith(data, kind, other));
                         });
                     }),
                     Step::MulAdd { a, b } => with_type!(dtype, T => {
-                        let data = data!(T, len);
-
                         with_operand!(chunk.operand::<T>(a, side_a), a => {
                             with_operand!(chunk.operand::<T>(b, side_b), b => {
-                                kernels::mul_add(data, a, b);
+                                change!(T, len, data => kernels::mul_add(data, a, b));
                             })
                         });
                     }),
-                    Step::Round => with_type!(dtype, T => kernels::round::<T>(data!(T, len))),
-                    Step::Abs => with_type!(dtype, T => kernels::abs::<T>(data!(T, len))),
-                    Step::Shuffle { ref order } => {
-                        kernels::shuffle(bytes!(len * dtype.size()), order);
-                    }
+                    Step::Round => with_type!(dtype, T => {
+                        change!(T, len, data => kernels::round::<T, _>(data));
+                    }),
+                    Step::Abs => with_type!(dtype, T => {
+                        change!(T, len, data => kernels::abs::<T, _>(data));
+                    }),
+                    Step::Shuffle { ref order } => match source.take() {
+                        Some(from) => {
+                            let out = &mut io.outputs[0][written * size..][..from.len()];
+
+                            kernels::shuffle_from(from, out, order);
+                            home = Some(out);
+                        }
+                        None => kernels::shuffle(bytes!(len * dtype.size()), order),
+                    },
                     Step::Compare { kind, value, mask } => with_type!(dtype, T => {
                         let data = read!(T, len);
                         let mask = &mut masks[usize::from(mask)][..len];
@@ -1028,11 +1079,10 @@ impl Plan {
                         kernels::unpack_bits(bits, &mut masks[usize::from(mask)][..len]);
                     }
                     Step::Select { mask, otherwise } => with_type!(dtype, T => {
-                        let data = data!(T, len);
                         let mask = &masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(otherwise, side_a), otherwise => {
-                            kernels::select(data, mask, otherwise);
+                            change!(T, len, data => kernels::select(data, mask, otherwise));
                         });
                     }),
                     Step::Compact { mask } => with_type!(dtype, T => {
