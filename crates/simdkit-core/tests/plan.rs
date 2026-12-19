@@ -8,20 +8,34 @@ fn plan(spec: Value) -> Plan {
 
 /// Runs a plan that writes one output, and returns the bytes it wrote: `size` bytes for each
 /// element the run reports.
+///
+/// It runs the plan twice, with the output at an aligned address and then at an odd one, because a
+/// store sink runs its steps in the output only when the output is aligned for the element type.
+/// It asserts that both runs wrote the same bytes.
 fn run(plan: &mut Plan, input: &[u8], args: &[f64], inputs: &[&[u8]], size: usize) -> Vec<u8> {
     let Shape { outputs, .. } = plan.shape(input.len(), args).expect("the run has a shape");
-    let mut output = vec![0; outputs[0]];
-    let written = plan
-        .run(Io {
-            input: Input::Bytes(input),
-            args,
-            inputs,
-            outputs: &mut [&mut output],
-        })
-        .expect("the run succeeds");
+    let mut words = vec![0u64; outputs[0] / 8 + 2];
+    let buffer: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
+    let found = [0, 1].map(|start| {
+        let output = &mut buffer[start..][..outputs[0]];
 
-    output.truncate(written.saturating_mul(size));
-    output
+        output.fill(0);
+
+        let written = plan
+            .run(Io {
+                input: Input::Bytes(input),
+                args,
+                inputs,
+                outputs: &mut [&mut *output],
+            })
+            .expect("the run succeeds");
+
+        output[..written.saturating_mul(size).min(output.len())].to_vec()
+    });
+    let [aligned, unaligned] = found;
+
+    assert_eq!(aligned, unaligned);
+    aligned
 }
 
 fn bytes<T: bytemuck::Pod>(values: &[T]) -> &[u8] {
@@ -263,6 +277,43 @@ fn a_narrowing_cast_runs_in_place() {
         values::<f32>(&buffer[..3000 * 4]),
         data.iter().map(|x| *x as f32).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn a_compact_step_runs_in_place() {
+    let mut plan = plan(json!({
+        "source": {"from": "load", "dtype": "i32"},
+        "steps": [
+            {"op": "compare", "kind": "gt", "value": {"arg": 0}, "mask": 0},
+            {"op": "compact", "mask": 0},
+        ],
+        "sink": {"to": "store"},
+        "args": 1,
+        "inputs": [],
+        "masks": 1,
+    }));
+    let data: Vec<i32> = (0..3000).map(|i| i * 7 % 13).collect();
+    let expected: Vec<i32> = data.iter().copied().filter(|x| *x > 5).collect();
+    let mut words = vec![0u64; data.len() / 2 + 1];
+
+    // The run takes a different path when the buffer is unaligned for i32.
+    for start in [0, 1] {
+        let buffer =
+            &mut bytemuck::cast_slice_mut::<u64, u8>(&mut words)[start..][..data.len() * 4];
+
+        buffer.copy_from_slice(bytes(&data));
+
+        let written = plan
+            .run(Io {
+                input: Input::Output(buffer.len()),
+                args: &[5.0],
+                inputs: &[],
+                outputs: &mut [&mut *buffer],
+            })
+            .unwrap();
+
+        assert_eq!(values::<i32>(&buffer[..written * 4]), expected);
+    }
 }
 
 #[test]

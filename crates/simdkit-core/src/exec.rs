@@ -579,6 +579,9 @@ impl Plan {
 
     /// Runs the plan and returns how many items it wrote to output 0. The items are elements for a
     /// store sink, windows for a reduce sink, and mask bits for a mask store.
+    ///
+    /// A plan with a compact step writes fewer elements than it reads. Its run can overwrite the
+    /// rest of the output, up to the length that `shape` reports.
     pub fn run(&mut self, io: Io) -> Result<usize, RunError> {
         let input_len = match io.input {
             Input::Bytes(bytes) => bytes.len(),
@@ -604,6 +607,17 @@ impl Plan {
             Source::Load { dtype, .. } | Source::LoadRuns { dtype, .. } => dtype,
         };
         let size = source_dtype.size();
+        // When a store sink's output is aligned for the final element type, the steps can run on
+        // each chunk in the output. The last cast writes its result there and the later steps run
+        // in place. A plan with no cast loads each chunk straight into the output.
+        let direct = matches!(spec.sink, Sink::Store { .. })
+            && (io.outputs[0].as_ptr() as usize).is_multiple_of(last.size());
+        let last_cast = spec
+            .steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Cast { .. }));
+        let direct_load =
+            direct && last_cast.is_none() && matches!(spec.source, Source::Load { .. });
         let mut reading = Cursor::default();
         let mut writing = Cursor::default();
         let mut written = 0;
@@ -627,27 +641,66 @@ impl Plan {
                 at,
                 len: (sizes.elements - at).min(CHUNK),
             };
-            let input = match io.input {
-                Input::Bytes(bytes) => bytes,
-                Input::Output(len) => &io.outputs[0][..len],
-            };
+            // The part of the output that contains this chunk, or `None` while the chunk is still in
+            // the `stream` register.
+            let mut home: Option<&mut [u8]> = None;
 
-            match (sizes.source, &spec.source) {
-                (Some(layout), _) => {
-                    let mut filled = 0;
+            if direct_load {
+                let from = at * size..(at + chunk.len) * size;
 
-                    while filled < chunk.len {
-                        let (from, count) = reading.take(layout, size, chunk.len - filled);
+                match io.input {
+                    Input::Bytes(bytes) => {
+                        io.outputs[0][written * size..][..chunk.len * size]
+                            .copy_from_slice(&bytes[from]);
+                    }
+                    // A compact step dropped elements from an earlier chunk, so this chunk is
+                    // written at a lower offset than it was read from.
+                    Input::Output(_) if written != at => {
+                        io.outputs[0].copy_within(from, written * size);
+                    }
+                    Input::Output(_) => {}
+                }
 
-                        stream.0[filled * size..][..count * size]
-                            .copy_from_slice(&input[from..][..count * size]);
-                        filled += count;
+                home = Some(&mut io.outputs[0][written * size..][..chunk.len * size]);
+            } else {
+                let input = match io.input {
+                    Input::Bytes(bytes) => bytes,
+                    Input::Output(len) => &io.outputs[0][..len],
+                };
+
+                match sizes.source {
+                    Some(layout) => {
+                        let mut filled = 0;
+
+                        while filled < chunk.len {
+                            let (from, count) = reading.take(layout, size, chunk.len - filled);
+
+                            stream.0[filled * size..][..count * size]
+                                .copy_from_slice(&input[from..][..count * size]);
+                            filled += count;
+                        }
+                    }
+                    None => {
+                        stream.0[..chunk.len * size]
+                            .copy_from_slice(&input[at * size..][..chunk.len * size]);
                     }
                 }
-                (None, _) => {
-                    stream.0[..chunk.len * size]
-                        .copy_from_slice(&input[at * size..][..chunk.len * size]);
-                }
+            }
+
+            // Returns the first `$len` bytes of the chunk, from the output once the chunk is there
+            // and from the `stream` register before that.
+            macro_rules! bytes {
+                ($len:expr) => {
+                    match home.as_deref_mut() {
+                        Some(bytes) => &mut bytes[..$len],
+                        None => &mut stream.0[..$len],
+                    }
+                };
+            }
+            macro_rules! data {
+                ($T:ty, $len:expr) => {
+                    bytemuck::cast_slice_mut::<u8, $T>(bytes!($len * size_of::<$T>()))
+                };
             }
 
             let big_endian = match spec.source {
@@ -655,15 +708,24 @@ impl Plan {
             };
 
             if big_endian {
-                with_type!(source_dtype, T => kernels::swap_bytes::<T>(stream.get_mut(chunk.len)));
+                with_type!(source_dtype, T => kernels::swap_bytes::<T>(data!(T, chunk.len)));
             }
 
             let mut dtype = source_dtype;
             // The number of elements in the chunk, which a compact step lowers.
             let mut len = chunk.len;
 
-            for step in &spec.steps {
+            for (index, step) in spec.steps.iter().enumerate() {
                 match *step {
+                    Step::Cast { to } if direct && last_cast == Some(index) => {
+                        let out = &mut io.outputs[0][written * to.size()..][..len * to.size()];
+
+                        with_type!(dtype, A => with_type!(to, B => {
+                            kernels::cast::<A, B>(stream.get(len), bytemuck::cast_slice_mut(out));
+                        }));
+                        home = Some(out);
+                        dtype = to;
+                    }
                     Step::Cast { to } => {
                         with_type!(dtype, A => with_type!(to, B => {
                             kernels::cast::<A, B>(stream.get(len), cast.get_mut(len));
@@ -672,14 +734,14 @@ impl Plan {
                         dtype = to;
                     }
                     Step::Arith { kind, value } => with_type!(dtype, T => {
-                        let data = stream.get_mut::<T>(len);
+                        let data = data!(T, len);
 
                         with_operand!(chunk.operand::<T>(value, side_a), other => {
                             kernels::arith(data, kind, other);
                         });
                     }),
                     Step::MulAdd { a, b } => with_type!(dtype, T => {
-                        let data = stream.get_mut::<T>(len);
+                        let data = data!(T, len);
 
                         with_operand!(chunk.operand::<T>(a, side_a), a => {
                             with_operand!(chunk.operand::<T>(b, side_b), b => {
@@ -688,10 +750,10 @@ impl Plan {
                         });
                     }),
                     Step::Shuffle { ref order } => {
-                        kernels::shuffle(&mut stream.0[..len * dtype.size()], order);
+                        kernels::shuffle(bytes!(len * dtype.size()), order);
                     }
                     Step::Compare { kind, value, mask } => with_type!(dtype, T => {
-                        let data = stream.get::<T>(len);
+                        let data = &*data!(T, len);
                         let mask = &mut masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(value, side_a), other => {
@@ -699,7 +761,7 @@ impl Plan {
                         });
                     }),
                     Step::Between { low, high, mask } => with_type!(dtype, T => {
-                        let data = stream.get::<T>(len);
+                        let data = &*data!(T, len);
                         let mask = &mut masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(low, side_a), low => {
@@ -709,7 +771,7 @@ impl Plan {
                         });
                     }),
                     Step::IsNan { mask } => with_type!(dtype, T => {
-                        kernels::is_nan::<T>(stream.get(len), &mut masks[usize::from(mask)][..len]);
+                        kernels::is_nan::<T>(data!(T, len), &mut masks[usize::from(mask)][..len]);
                     }),
                     Step::MaskAnd { a, b, mask } | Step::MaskOr { a, b, mask } => {
                         // `Plan::new` checked that `mask` is neither `a` nor `b`.
@@ -737,7 +799,7 @@ impl Plan {
                         kernels::unpack_bits(bits, &mut masks[usize::from(mask)][..len]);
                     }
                     Step::Select { mask, otherwise } => with_type!(dtype, T => {
-                        let data = stream.get_mut::<T>(len);
+                        let data = data!(T, len);
                         let mask = &masks[usize::from(mask)][..len];
 
                         with_operand!(chunk.operand::<T>(otherwise, side_a), otherwise => {
@@ -746,7 +808,7 @@ impl Plan {
                     }),
                     Step::Compact { mask } => with_type!(dtype, T => {
                         len = kernels::compact::<T>(
-                            stream.get_mut(len),
+                            data!(T, len),
                             &masks[usize::from(mask)][..len],
                         );
                     }),
@@ -757,12 +819,13 @@ impl Plan {
 
             match spec.sink {
                 Sink::Store { big_endian } | Sink::StoreRuns { big_endian, .. } if big_endian => {
-                    with_type!(dtype, T => kernels::swap_bytes::<T>(stream.get_mut(len)));
+                    with_type!(dtype, T => kernels::swap_bytes::<T>(data!(T, len)));
                 }
                 _ => {}
             }
 
             match spec.sink {
+                Sink::Store { .. } if home.is_some() => {}
                 Sink::Store { .. } => {
                     io.outputs[0][written * size..][..len * size]
                         .copy_from_slice(&stream.0[..len * size]);

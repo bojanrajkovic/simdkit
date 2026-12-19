@@ -534,7 +534,7 @@ export class Stream<D extends DType, A extends string, I, M extends string, In =
   /**
    * Drops the elements where `mask` isn't set. Later steps run on the kept elements only, so they
    * can't use side inputs or masks. A run still needs an output with room for every element the
-   * plan reads.
+   * plan reads, and it can overwrite the part of the output after the elements it kept.
    */
   compact(mask: M) {
     return this.#step<D, A, I, M>((draft) =>
