@@ -176,6 +176,10 @@ for macOS on arm64. It tests each addon and packs all five into one npm tarball.
 uploads the tarball as a workflow artifact. A run for a `v*` tag also attaches the tarball to the
 tag's GitHub release. The workflow doesn't publish to a registry.
 
+The Release workflow runs Release Please, which reads the commits on `main` and keeps open a pull
+request that bumps the version. When that pull request merges, Release Please creates the
+`v<version>` tag and the GitHub release.
+
 The workflow attests the tarball only when the repository is public, because GitHub rejects an
 attestation for a private repository that a user owns. Verify an attested tarball with
 `gh attestation verify <file> --repo <owner>/<repo>`.
