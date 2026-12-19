@@ -1,0 +1,17 @@
+[package]
+name = "simdkit-node"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = "3.17.0"
+napi-derive = "3.8.0"
+simdkit-core = { version = "0.0.0", path = "../simdkit-core" }
+
+[build-dependencies]
+napi-build = "2.7.0"

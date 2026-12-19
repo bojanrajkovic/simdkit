@@ -1,0 +1,25 @@
+{
+  "name": "simdkit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "napi": {
+    "binaryName": "simdkit"
+  },
+  "scripts": {
+    "build": "napi build --release --platform --esm --manifest-path ../../crates/simdkit-node/Cargo.toml --output-dir ."
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.12.0"
+  }
+}
