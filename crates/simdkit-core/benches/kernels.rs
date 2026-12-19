@@ -27,13 +27,28 @@ fn bench(c: &mut Criterion) {
         b.iter(|| kernels::select(black_box(&mut floats[..]), &mask, Splat(f64::NAN)))
     });
 
-    group.bench_function("cast_scale i16 to f64, 3 stages and select", |b| {
+    group.bench_function("cast_scale i16 to f64, arithmetic and select", |b| {
         b.iter(|| {
             kernels::cast_scale(
                 black_box(&ints[..]),
                 &mut floats[..],
-                [(1.0, 5.0), (1.0000001, -0.0), (1.0, -5.0)],
-                Some((&mask, f64::NAN)),
+                [5.0, 1.0000001, -5.0],
+                Some(kernels::Keep::Mask(&mask, f64::NAN)),
+            )
+        })
+    });
+
+    group.bench_function("cast_scale i16 to f64, arithmetic and range", |b| {
+        b.iter(|| {
+            kernels::cast_scale(
+                black_box(&ints[..]),
+                &mut floats[..],
+                [5.0, 1.0000001, -5.0],
+                Some(kernels::Keep::Range {
+                    low: -500.0,
+                    high: 500.0,
+                    otherwise: f64::NAN,
+                }),
             )
         })
     });

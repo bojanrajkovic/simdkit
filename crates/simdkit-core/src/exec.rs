@@ -6,9 +6,9 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::clmul;
-use crate::dtype::{DType, Element, with_type};
+use crate::dtype::{CastTo, DType, Element, with_type};
 use crate::kernels::{self, Splat};
-use crate::plan::{Plan, Reducer, Runs, STAGES, Sink, Source, Stage, Step, Value};
+use crate::plan::{Affine, Keep, Plan, Reducer, Runs, Sink, Source, Step, Value};
 
 /// The number of elements the interpreter moves through the steps at a time.
 pub(crate) const CHUNK: usize = 1024;
@@ -267,34 +267,48 @@ impl Chunk<'_> {
         T::from_f64(self.args[usize::from(index)])
     }
 
-    /// Returns each stage of a `Scale` step as the pair `(m, c)` of `x * m + c`. Applying a pair
-    /// produces the same bits as the step that the pair replaces, except that a NaN result can
-    /// have a different sign and payload. The entries after the last stage are `(1, -0.0)`, which
-    /// leaves every value unchanged.
-    fn stages<T: Element>(&self, stages: &[Stage]) -> [(T, T); STAGES] {
+    /// Returns `[a, m, c]` for the `(x + a) * m + c` of a `Scale` step. The expression produces
+    /// the same bits as the steps that it replaces, except that a NaN result can have a different
+    /// sign and payload. It returns -0.0 for an absent `a` or `c` and 1 for an absent `m`. Those
+    /// values leave every element unchanged.
+    fn affine<T: Element>(&self, affine: Affine) -> [T; 3] {
         // Adding -0.0 keeps the sign of a zero, and adding 0.0 doesn't.
-        let (one, zero) = (T::from_f64(1.0), T::from_f64(-0.0));
-        let mut pairs = [(one, zero); STAGES];
+        let zero = T::from_f64(-0.0);
+        let term = |term: Option<crate::plan::Term>| match term {
+            None => zero,
+            Some(term) if term.negate => zero.sub(self.arg(term.arg)),
+            Some(term) => self.arg(term.arg),
+        };
 
-        for (pair, stage) in pairs.iter_mut().zip(stages) {
-            *pair = match *stage {
-                Stage::Add(arg) => (one, self.arg(arg)),
-                Stage::Sub(arg) => (one, zero.sub(self.arg(arg))),
-                Stage::Mul(arg) => (self.arg(arg), zero),
-                Stage::MulAdd(a, b) => (self.arg(a), self.arg(b)),
-            };
-        }
-
-        pairs
+        [
+            term(affine.a),
+            affine.m.map_or(T::from_f64(1.0), |arg| self.arg(arg)),
+            term(affine.c),
+        ]
     }
 
-    /// Returns the mask and the replacement value of a `Scale` step's select.
-    fn select<'a, T: Element>(
+    /// Converts a `Scale` step's `Keep` to the kernel's `Keep`, reading each argument as `B`. The
+    /// step reads elements of type `A`, so the function reads a range's bounds as `A` before it
+    /// converts them to `B`, as a `Between` step does.
+    fn keep<'a, A: Element + CastTo<B>, B: Element>(
         &self,
-        select: Option<(u16, u16)>,
+        keep: Option<Keep>,
         masks: &'a [Vec<u8>],
-    ) -> Option<(&'a [u8], T)> {
-        select.map(|(mask, otherwise)| (&masks[usize::from(mask)][..self.len], self.arg(otherwise)))
+    ) -> Option<kernels::Keep<'a, B>> {
+        keep.map(|keep| match keep {
+            Keep::Mask { mask, otherwise } => {
+                kernels::Keep::Mask(&masks[usize::from(mask)][..self.len], self.arg(otherwise))
+            }
+            Keep::Range {
+                low,
+                high,
+                otherwise,
+            } => kernels::Keep::Range {
+                low: self.arg::<A>(low).cast(),
+                high: self.arg::<A>(high).cast(),
+                otherwise: self.arg(otherwise),
+            },
+        })
     }
 
     /// Reads a step's operand. It copies a side input to `side`, so the kernel reads aligned
@@ -774,13 +788,13 @@ impl Plan {
                         macro_rules! convert {
                             ($to:expr) => {
                                 match *step {
-                                    Step::Scale { ref stages, select, .. } => {
+                                    Step::Scale { affine, keep, .. } => {
                                         with_float!(to, B => with_type!(dtype, A => {
-                                            kernels::cast_scale::<A, B, STAGES>(
+                                            kernels::cast_scale::<A, B>(
                                                 stream.get(len),
                                                 bytemuck::cast_slice_mut($to),
-                                                chunk.stages(stages),
-                                                chunk.select(select, masks),
+                                                chunk.affine(affine),
+                                                chunk.keep::<A, B>(keep, masks),
                                             );
                                         }))
                                     }
@@ -806,13 +820,11 @@ impl Plan {
 
                         dtype = to;
                     }
-                    Step::Scale {
-                        ref stages, select, ..
-                    } => with_type!(dtype, T => {
-                        kernels::scale::<T, STAGES>(
+                    Step::Scale { affine, keep, .. } => with_type!(dtype, T => {
+                        kernels::scale::<T>(
                             data!(T, len),
-                            chunk.stages(stages),
-                            chunk.select(select, masks),
+                            chunk.affine(affine),
+                            chunk.keep::<T, T>(keep, masks),
                         );
                     }),
                     Step::Arith { kind, value } => with_type!(dtype, T => {

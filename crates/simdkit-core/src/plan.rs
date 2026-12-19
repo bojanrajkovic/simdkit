@@ -126,80 +126,171 @@ pub enum Step {
     /// Runs these consecutive steps in one loop:
     ///
     /// - an optional cast to a float type;
-    /// - up to [`STAGES`] arithmetic steps whose operands are arguments;
+    /// - arithmetic steps whose operands are arguments, for as long as `(x + a) * m + c` can
+    ///   compute them;
     /// - an optional `Select` whose `otherwise` is an argument.
+    ///
+    /// The step also includes a `Between` that comes before those steps when its bounds are
+    /// arguments and the `Select` is the only reader of the mask that the `Between` writes.
     ///
     /// `Plan::new` replaces the separate steps with this step. The loop stores each element once.
     /// The separate steps store it once per step.
     #[serde(skip)]
     Scale {
         cast: Option<DType>,
-        stages: Vec<Stage>,
-        select: Option<(u16, u16)>,
+        affine: Affine,
+        keep: Option<Keep>,
     },
 }
 
-/// The maximum number of arithmetic steps that one `Scale` step replaces.
-pub(crate) const STAGES: usize = 3;
-
-/// An arithmetic step in a `Scale` step. Each field is the index of an argument.
+/// The elements that a `Scale` step keeps. The step replaces every other element with the argument
+/// `otherwise`. Every field except `mask` is the index of an argument.
 #[derive(Clone, Copy, Debug)]
-pub enum Stage {
-    Add(u16),
-    Sub(u16),
-    Mul(u16),
-    MulAdd(u16, u16),
+pub enum Keep {
+    /// Keeps the elements where `mask` is set.
+    Mask { mask: u16, otherwise: u16 },
+    /// Keeps the elements that were between `low` and `high` before the step changed them.
+    Range { low: u16, high: u16, otherwise: u16 },
 }
 
-impl Stage {
-    fn of(step: &Step) -> Option<Self> {
+/// The arguments of `(x + a) * m + c`, which a `Scale` step computes in place of its arithmetic
+/// steps. An absent term leaves the value unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Affine {
+    pub a: Option<Term>,
+    /// The index of an argument.
+    pub m: Option<u16>,
+    pub c: Option<Term>,
+}
+
+/// An argument that a `Scale` step adds, or subtracts when `negate` is set.
+#[derive(Clone, Copy, Debug)]
+pub struct Term {
+    pub arg: u16,
+    pub negate: bool,
+}
+
+impl Affine {
+    fn is_empty(&self) -> bool {
+        self.a.is_none() && self.m.is_none() && self.c.is_none()
+    }
+
+    /// Adds `step` to the expression when `(x + a) * m + c` can compute `step` after the steps
+    /// already added. Returns whether it added `step`.
+    fn push(&mut self, step: &Step) -> bool {
+        let multiplied = self.m.is_some() || self.c.is_some();
+
         match *step {
             Step::Arith {
-                kind: Arith::Add,
+                kind: kind @ (Arith::Add | Arith::Sub),
                 value: Value::Arg(arg),
-            } => Some(Self::Add(arg)),
-            Step::Arith {
-                kind: Arith::Sub,
-                value: Value::Arg(arg),
-            } => Some(Self::Sub(arg)),
+            } if self.c.is_none() => {
+                let term = Some(Term {
+                    arg,
+                    negate: kind == Arith::Sub,
+                });
+
+                if self.a.is_none() && !multiplied {
+                    self.a = term;
+                } else {
+                    self.c = term;
+                }
+            }
             Step::Arith {
                 kind: Arith::Mul,
                 value: Value::Arg(arg),
-            } => Some(Self::Mul(arg)),
+            } if !multiplied => self.m = Some(arg),
             Step::MulAdd {
                 a: Value::Arg(a),
                 b: Value::Arg(b),
-            } => Some(Self::MulAdd(a, b)),
-            _ => None,
+            } if !multiplied => {
+                self.m = Some(a);
+                self.c = Some(Term {
+                    arg: b,
+                    negate: false,
+                });
+            }
+            _ => return false,
+        }
+
+        true
+    }
+}
+
+impl Step {
+    fn reads_mask(&self, index: u16) -> bool {
+        match *self {
+            Step::MaskAnd { a, b, .. } | Step::MaskOr { a, b, .. } => a == index || b == index,
+            Step::MaskNot { a, .. } => a == index,
+            Step::Select { mask, .. } | Step::Compact { mask } => mask == index,
+            _ => false,
         }
     }
 }
 
-/// Merges each run of two or more steps that one `Scale` step can run into a `Scale` step.
-fn fuse(steps: Vec<Step>) -> Vec<Step> {
-    let mut fused = Vec::with_capacity(steps.len());
-    let mut rest = steps.as_slice();
+impl Sink {
+    fn reads_mask(&self, index: u16) -> bool {
+        match self {
+            Sink::StoreMask { mask } => *mask == index,
+            Sink::Reduce { reducers, .. } => reducers.iter().any(|reducer| match *reducer {
+                Reducer::Value { mask, .. } => mask == Some(index),
+                Reducer::Any { mask } => mask == index,
+                Reducer::ClmulFold { .. } => false,
+            }),
+            Sink::Store { .. } | Sink::StoreRuns { .. } => false,
+        }
+    }
+}
 
-    while let Some(first) = rest.first() {
-        let mut taken = 0;
-        let cast = match *first {
-            Step::Cast {
+/// Returns whether a cast from `from` to the float type `to` represents every value of `from`
+/// exactly. Returns true when `to` is `None`, because the elements aren't cast.
+fn exact(from: DType, to: Option<DType>) -> bool {
+    match to {
+        None => true,
+        Some(DType::F64) => !matches!(from, DType::U64 | DType::I64),
+        Some(_) => matches!(
+            from,
+            DType::U8 | DType::I8 | DType::U16 | DType::I16 | DType::F32
+        ),
+    }
+}
+
+/// Merges each run of two or more steps that one `Scale` step can run into a `Scale` step.
+fn fuse(spec: &Spec) -> Vec<Step> {
+    let steps = &spec.steps;
+    let mut dtype = match spec.source {
+        Source::Load { dtype, .. } | Source::LoadRuns { dtype, .. } => dtype,
+    };
+    let mut fused = Vec::with_capacity(steps.len());
+    let mut at = 0;
+
+    while at < steps.len() {
+        let range = match steps[at] {
+            Step::Between {
+                low: Value::Arg(low),
+                high: Value::Arg(high),
+                mask,
+            } => Some((low, high, mask)),
+            _ => None,
+        };
+        let mut end = at + usize::from(range.is_some());
+        let cast = match steps.get(end) {
+            Some(&Step::Cast {
                 to: to @ (DType::F32 | DType::F64),
-            } => Some(to),
+            }) => Some(to),
             _ => None,
         };
 
-        taken += usize::from(cast.is_some());
+        end += usize::from(cast.is_some());
 
-        let stages: Vec<Stage> = rest[taken..]
+        let mut affine = Affine::default();
+
+        end += steps[end..]
             .iter()
-            .take(STAGES)
-            .map_while(Stage::of)
-            .collect();
+            .take_while(|step| affine.push(step))
+            .count();
 
-        taken += stages.len();
-
-        let select = match rest.get(taken) {
+        let select = match steps.get(end) {
             Some(&Step::Select {
                 mask,
                 otherwise: Value::Arg(otherwise),
@@ -207,19 +298,41 @@ fn fuse(steps: Vec<Step>) -> Vec<Step> {
             _ => None,
         };
 
-        taken += usize::from(select.is_some());
+        end += usize::from(select.is_some());
 
-        // A stage changes the bits of a signaling NaN, so a cast and a select alone stay apart.
-        if taken >= 2 && !stages.is_empty() {
-            fused.push(Step::Scale {
-                cast,
-                stages,
-                select,
-            });
-            rest = &rest[taken..];
+        // The loop compares the converted element with the converted bounds, so the cast must be
+        // exact. The loop skips writing the mask, so the `Select` must be the mask's only reader.
+        let keep = match (range, select) {
+            (Some((low, high, set)), Some((mask, otherwise)))
+                if mask == set
+                    && exact(dtype, cast)
+                    && !steps[end..].iter().any(|step| step.reads_mask(set))
+                    && !spec.sink.reads_mask(set) =>
+            {
+                Some(Keep::Range {
+                    low,
+                    high,
+                    otherwise,
+                })
+            }
+            (None, Some((mask, otherwise))) => Some(Keep::Mask { mask, otherwise }),
+            _ => None,
+        };
+        let whole = range.is_none() || matches!(keep, Some(Keep::Range { .. }));
+
+        // Arithmetic changes the bits of a signaling NaN, so a cast followed only by a select stays
+        // as separate steps.
+        if whole && end - at >= 2 && !affine.is_empty() {
+            fused.push(Step::Scale { cast, affine, keep });
+            dtype = cast.unwrap_or(dtype);
+            at = end;
         } else {
-            fused.push(first.clone());
-            rest = &rest[1..];
+            if let Step::Cast { to } = steps[at] {
+                dtype = to;
+            }
+
+            fused.push(steps[at].clone());
+            at += 1;
         }
     }
 
@@ -607,7 +720,7 @@ impl Plan {
 
         let scratch = Scratch::new(spec.masks);
         let spec = Spec {
-            steps: fuse(spec.steps),
+            steps: fuse(&spec),
             ..spec
         };
 

@@ -155,17 +155,31 @@ proptest! {
 
     #[test]
     fn fused_steps_match_separate_steps(
-        data in prop::collection::vec(prop_oneof![any::<i32>(), -3i32..3], 0..2500),
+        // An f32 can't hold every integer above 2^24.
+        data in prop::collection::vec(
+            prop_oneof![any::<i32>(), -3i32..3, 16_777_210i32..16_777_225],
+            0..2500,
+        ),
         to in prop_oneof![Just(None), Just(Some("f32")), Just(Some("f64"))],
         stages in prop::collection::vec((0usize..4, 0usize..4, 0usize..4), 0..5),
         with_select: bool,
+        // With a range, a `between` step writes the select's mask, and `Plan::new` merges that step
+        // too. Some bounds are fractions and some are close to the elements.
+        range in prop::option::of(prop::array::uniform2(
+            prop_oneof![-3e9f64..3e9, -4.0f64..4.0, 16_777_210.0f64..16_777_225.0],
+        )),
+        // A second select reads the mask again, so `Plan::new` must keep the `between` step.
+        reread: bool,
         numbers in prop::collection::vec(prop_oneof![-1e3f64..1e3, Just(0.0), Just(-0.0), Just(1.0)], 4),
     ) {
         // `Plan::new` merges a cast, arithmetic steps, and a select into one `Scale` step. When
         // `apart` is set, a `minimum` step with infinity follows every step. It leaves every value
         // unchanged, and `Plan::new` can't merge the steps on either side of it.
         let build = |apart: bool| {
-            let mut steps = vec![json!({"op": "compare", "kind": "gt", "value": {"arg": 4}, "mask": 0})];
+            let mut steps = vec![match range {
+                Some(_) => json!({"op": "between", "low": {"arg": 7}, "high": {"arg": 8}, "mask": 0}),
+                None => json!({"op": "compare", "kind": "gt", "value": {"arg": 4}, "mask": 0}),
+            }];
 
             if let Some(to) = to {
                 steps.push(json!({"op": "cast", "to": to}));
@@ -184,6 +198,10 @@ proptest! {
                 steps.push(json!({"op": "select", "mask": 0, "otherwise": {"arg": 5}}));
             }
 
+            if reread {
+                steps.push(json!({"op": "select", "mask": 0, "otherwise": {"arg": 4}}));
+            }
+
             if apart {
                 let keep = json!({"op": "arith", "kind": "minimum", "value": {"arg": 6}});
 
@@ -194,12 +212,15 @@ proptest! {
                 "source": {"from": "load", "dtype": "i32"},
                 "steps": steps,
                 "sink": {"to": "store"},
-                "args": 7,
+                "args": 9,
                 "inputs": [],
                 "masks": 1,
             }))
         };
-        let args = [numbers[0], numbers[1], numbers[2], numbers[3], 0.0, f64::NAN, f64::INFINITY];
+        let [low, high] = range.unwrap_or_default();
+        let args = [
+            numbers[0], numbers[1], numbers[2], numbers[3], 0.0, f64::NAN, f64::INFINITY, low, high,
+        ];
         let size = if to == Some("f64") { 8 } else { 4 };
 
         prop_assert_eq!(

@@ -141,50 +141,88 @@ pub fn cast<S: Simd, A: Element + CastTo<B>, B: Element>(from: &[A], to: &mut [B
 }
 
 #[inline(always)]
-fn stage<T: Element, const N: usize>(value: T, stages: &[(T, T); N]) -> T {
-    stages.iter().fold(value, |x, &(m, c)| x.mul_add(m, c))
+fn affine<T: Element>(value: T, [a, m, c]: [T; 3]) -> T {
+    value.add(a).mul_add(m, c)
 }
 
-/// Sets each element `x` to `x * m + c`, once for each stage `(m, c)` in order. With a mask, it
-/// then replaces the element with `otherwise` where the mask byte is clear.
+/// The elements that [`scale`] and [`cast_scale`] keep. Both functions replace every other element
+/// with `otherwise`.
+#[derive(Clone, Copy)]
+pub enum Keep<'a, T> {
+    /// Keeps each element whose mask byte is set.
+    Mask(&'a [u8], T),
+    /// Keeps each element `x` where `low <= x <= high`. The comparison uses `x` as it was before
+    /// the arithmetic.
+    Range { low: T, high: T, otherwise: T },
+}
+
+/// Sets each element `x` to `(x + a) * m + c`, where `terms` is `[a, m, c]`. With `keep`, it
+/// then replaces every element outside `keep` with `otherwise`.
 #[with_simd]
-pub fn scale<S: Simd, T: Element, const N: usize>(
-    data: &mut [T],
-    stages: [(T, T); N],
-    select: Option<(&[u8], T)>,
-) {
-    match select {
+pub fn scale<S: Simd, T: Element>(data: &mut [T], terms: [T; 3], keep: Option<Keep<'_, T>>) {
+    match keep {
         None => {
             for value in data {
-                *value = stage(*value, &stages);
+                *value = affine(*value, terms);
             }
         }
-        Some((mask, otherwise)) => {
+        Some(Keep::Mask(mask, otherwise)) => {
             for (value, &keep) in data.iter_mut().zip(mask) {
-                *value = stage(*value, &stages).pick(otherwise, keep);
+                *value = affine(*value, terms).pick(otherwise, keep);
+            }
+        }
+        Some(Keep::Range {
+            low,
+            high,
+            otherwise,
+        }) => {
+            for value in data {
+                let (x, scaled) = (*value, affine(*value, terms));
+
+                *value = if low <= x && x <= high {
+                    scaled
+                } else {
+                    otherwise
+                };
             }
         }
     }
 }
 
-/// Converts each element of `from` to `B`, applies the stages and the mask as [`scale`] does, and
-/// writes the result to `to`.
+/// Converts each element of `from` to `B`, applies the arithmetic and `keep` as [`scale`] does, and
+/// writes the result to `to`. A `Keep::Range` compares the converted element with its bounds.
 #[with_simd]
-pub fn cast_scale<S: Simd, A: Element + CastTo<B>, B: Element, const N: usize>(
+pub fn cast_scale<S: Simd, A: Element + CastTo<B>, B: Element>(
     from: &[A],
     to: &mut [B],
-    stages: [(B, B); N],
-    select: Option<(&[u8], B)>,
+    terms: [B; 3],
+    keep: Option<Keep<'_, B>>,
 ) {
-    match select {
+    match keep {
         None => {
             for (value, out) in from.iter().zip(to) {
-                *out = stage(value.cast(), &stages);
+                *out = affine(value.cast(), terms);
             }
         }
-        Some((mask, otherwise)) => {
+        Some(Keep::Mask(mask, otherwise)) => {
             for ((value, out), &keep) in from.iter().zip(to).zip(mask) {
-                *out = stage(value.cast(), &stages).pick(otherwise, keep);
+                *out = affine(value.cast(), terms).pick(otherwise, keep);
+            }
+        }
+        Some(Keep::Range {
+            low,
+            high,
+            otherwise,
+        }) => {
+            for (value, out) in from.iter().zip(to) {
+                let x: B = value.cast();
+                let scaled = affine(x, terms);
+
+                *out = if low <= x && x <= high {
+                    scaled
+                } else {
+                    otherwise
+                };
             }
         }
     }
