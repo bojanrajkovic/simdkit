@@ -109,6 +109,15 @@ Use a plan when a result passes through more than one step. A plan runs all its 
 small part of the array while that part is in the CPU's cache, and it allocates no array between
 steps.
 
+### Recipes
+
+[docs/recipes.md](docs/recipes.md) shows how to combine these steps into four jobs:
+
+- decoding scaled samples from fixed-size records
+- finding the lowest and highest sample of each bucket
+- computing a CRC
+- encoding rows with nullable fields
+
 ## Plans
 
 A plan describes one pass over an array: where the elements come from, the steps that change them,
