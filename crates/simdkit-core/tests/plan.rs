@@ -154,6 +154,61 @@ proptest! {
     }
 
     #[test]
+    fn fused_steps_match_separate_steps(
+        data in prop::collection::vec(prop_oneof![any::<i32>(), -3i32..3], 0..2500),
+        to in prop_oneof![Just(None), Just(Some("f32")), Just(Some("f64"))],
+        stages in prop::collection::vec((0usize..4, 0usize..4, 0usize..4), 0..5),
+        with_select: bool,
+        numbers in prop::collection::vec(prop_oneof![-1e3f64..1e3, Just(0.0), Just(-0.0), Just(1.0)], 4),
+    ) {
+        // `Plan::new` merges a cast, arithmetic steps, and a select into one `Scale` step. When
+        // `apart` is set, a `minimum` step with infinity follows every step. It leaves every value
+        // unchanged, and `Plan::new` can't merge the steps on either side of it.
+        let build = |apart: bool| {
+            let mut steps = vec![json!({"op": "compare", "kind": "gt", "value": {"arg": 4}, "mask": 0})];
+
+            if let Some(to) = to {
+                steps.push(json!({"op": "cast", "to": to}));
+            }
+
+            for &(kind, a, b) in &stages {
+                steps.push(match kind {
+                    0 => json!({"op": "arith", "kind": "add", "value": {"arg": a}}),
+                    1 => json!({"op": "arith", "kind": "sub", "value": {"arg": a}}),
+                    2 => json!({"op": "arith", "kind": "mul", "value": {"arg": a}}),
+                    _ => json!({"op": "mulAdd", "a": {"arg": a}, "b": {"arg": b}}),
+                });
+            }
+
+            if with_select {
+                steps.push(json!({"op": "select", "mask": 0, "otherwise": {"arg": 5}}));
+            }
+
+            if apart {
+                let keep = json!({"op": "arith", "kind": "minimum", "value": {"arg": 6}});
+
+                steps = steps.into_iter().flat_map(|step| [step, keep.clone()]).collect();
+            }
+
+            plan(json!({
+                "source": {"from": "load", "dtype": "i32"},
+                "steps": steps,
+                "sink": {"to": "store"},
+                "args": 7,
+                "inputs": [],
+                "masks": 1,
+            }))
+        };
+        let args = [numbers[0], numbers[1], numbers[2], numbers[3], 0.0, f64::NAN, f64::INFINITY];
+        let size = if to == Some("f64") { 8 } else { 4 };
+
+        prop_assert_eq!(
+            run(&mut build(false), bytes(&data), &args, &[], size),
+            run(&mut build(true), bytes(&data), &args, &[], size)
+        );
+    }
+
+    #[test]
     fn compact_keeps_the_masked_elements(
         // One element in ten is NaN, so some groups of 8 keep every element and some don't.
         data in prop::collection::vec(prop_oneof![9 => -1e6f32..1e6, 1 => Just(f32::NAN)], 0..3000),

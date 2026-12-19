@@ -27,6 +27,17 @@ fn bench(c: &mut Criterion) {
         b.iter(|| kernels::select(black_box(&mut floats[..]), &mask, Splat(f64::NAN)))
     });
 
+    group.bench_function("cast_scale i16 to f64, 3 stages and select", |b| {
+        b.iter(|| {
+            kernels::cast_scale(
+                black_box(&ints[..]),
+                &mut floats[..],
+                [(1.0, 5.0), (1.0000001, -0.0), (1.0, -5.0)],
+                Some((&mask, f64::NAN)),
+            )
+        })
+    });
+
     for window in [25, 250, CHUNK] {
         group.bench_function(format!("min f64, windows of {window}"), |b| {
             b.iter(|| {

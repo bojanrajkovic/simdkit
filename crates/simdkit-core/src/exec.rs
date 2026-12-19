@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::clmul;
 use crate::dtype::{DType, Element, with_type};
 use crate::kernels::{self, Splat};
-use crate::plan::{Plan, Reducer, Runs, Sink, Source, Step, Value};
+use crate::plan::{Plan, Reducer, Runs, STAGES, Sink, Source, Stage, Step, Value};
 
 /// The number of elements the interpreter moves through the steps at a time.
 pub(crate) const CHUNK: usize = 1024;
@@ -234,6 +234,25 @@ macro_rules! with_operand {
     };
 }
 
+/// Runs `$body` with `$T` bound to the float type of `$dtype`.
+macro_rules! with_float {
+    ($dtype:expr, $T:ident => $body:expr) => {
+        match $dtype {
+            DType::F32 => {
+                type $T = f32;
+                $body
+            }
+            DType::F64 => {
+                type $T = f64;
+                $body
+            }
+            _ => unreachable!(
+                "`Plan::new` puts a cast in a `Scale` step only when it casts to a float type"
+            ),
+        }
+    };
+}
+
 /// The parts of a run that every step reads.
 struct Chunk<'a> {
     args: &'a [f64],
@@ -244,6 +263,40 @@ struct Chunk<'a> {
 }
 
 impl Chunk<'_> {
+    fn arg<T: Element>(&self, index: u16) -> T {
+        T::from_f64(self.args[usize::from(index)])
+    }
+
+    /// Returns each stage of a `Scale` step as the pair `(m, c)` of `x * m + c`. Applying a pair
+    /// produces the same bits as the step that the pair replaces, except that a NaN result can
+    /// have a different sign and payload. The entries after the last stage are `(1, -0.0)`, which
+    /// leaves every value unchanged.
+    fn stages<T: Element>(&self, stages: &[Stage]) -> [(T, T); STAGES] {
+        // Adding -0.0 keeps the sign of a zero, and adding 0.0 doesn't.
+        let (one, zero) = (T::from_f64(1.0), T::from_f64(-0.0));
+        let mut pairs = [(one, zero); STAGES];
+
+        for (pair, stage) in pairs.iter_mut().zip(stages) {
+            *pair = match *stage {
+                Stage::Add(arg) => (one, self.arg(arg)),
+                Stage::Sub(arg) => (one, zero.sub(self.arg(arg))),
+                Stage::Mul(arg) => (self.arg(arg), zero),
+                Stage::MulAdd(a, b) => (self.arg(a), self.arg(b)),
+            };
+        }
+
+        pairs
+    }
+
+    /// Returns the mask and the replacement value of a `Scale` step's select.
+    fn select<'a, T: Element>(
+        &self,
+        select: Option<(u16, u16)>,
+        masks: &'a [Vec<u8>],
+    ) -> Option<(&'a [u8], T)> {
+        select.map(|(mask, otherwise)| (&masks[usize::from(mask)][..self.len], self.arg(otherwise)))
+    }
+
     /// Reads a step's operand. It copies a side input to `side`, so the kernel reads aligned
     /// memory.
     fn operand<'a, T: Element>(&self, value: Value, side: &'a mut Register) -> Operand<'a, T> {
@@ -559,7 +612,7 @@ impl Plan {
 
         for step in &self.spec.steps {
             match step {
-                Step::Cast { to } => dtype = *to,
+                Step::Cast { to } | Step::Scale { cast: Some(to), .. } => dtype = *to,
                 Step::Shuffle { order } => {
                     let bytes = sizes.elements * dtype.size();
 
@@ -612,10 +665,9 @@ impl Plan {
         // in place. A plan with no cast loads each chunk straight into the output.
         let direct = matches!(spec.sink, Sink::Store { .. })
             && (io.outputs[0].as_ptr() as usize).is_multiple_of(last.size());
-        let last_cast = spec
-            .steps
-            .iter()
-            .rposition(|step| matches!(step, Step::Cast { .. }));
+        let last_cast = spec.steps.iter().rposition(|step| {
+            matches!(step, Step::Cast { .. } | Step::Scale { cast: Some(_), .. })
+        });
         let direct_load =
             direct && last_cast.is_none() && matches!(spec.source, Source::Load { .. });
         let mut reading = Cursor::default();
@@ -717,22 +769,52 @@ impl Plan {
 
             for (index, step) in spec.steps.iter().enumerate() {
                 match *step {
-                    Step::Cast { to } if direct && last_cast == Some(index) => {
-                        let out = &mut io.outputs[0][written * to.size()..][..len * to.size()];
+                    Step::Cast { to } | Step::Scale { cast: Some(to), .. } => {
+                        // Converts the chunk in `stream` and writes the result to `$to`.
+                        macro_rules! convert {
+                            ($to:expr) => {
+                                match *step {
+                                    Step::Scale { ref stages, select, .. } => {
+                                        with_float!(to, B => with_type!(dtype, A => {
+                                            kernels::cast_scale::<A, B, STAGES>(
+                                                stream.get(len),
+                                                bytemuck::cast_slice_mut($to),
+                                                chunk.stages(stages),
+                                                chunk.select(select, masks),
+                                            );
+                                        }))
+                                    }
+                                    _ => with_type!(dtype, A => with_type!(to, B => {
+                                        kernels::cast::<A, B>(
+                                            stream.get(len),
+                                            bytemuck::cast_slice_mut($to),
+                                        );
+                                    })),
+                                }
+                            };
+                        }
 
-                        with_type!(dtype, A => with_type!(to, B => {
-                            kernels::cast::<A, B>(stream.get(len), bytemuck::cast_slice_mut(out));
-                        }));
-                        home = Some(out);
+                        if direct && last_cast == Some(index) {
+                            let out = &mut io.outputs[0][written * to.size()..][..len * to.size()];
+
+                            convert!(&mut *out);
+                            home = Some(out);
+                        } else {
+                            convert!(&mut cast.0[..len * to.size()]);
+                            std::mem::swap(stream, cast);
+                        }
+
                         dtype = to;
                     }
-                    Step::Cast { to } => {
-                        with_type!(dtype, A => with_type!(to, B => {
-                            kernels::cast::<A, B>(stream.get(len), cast.get_mut(len));
-                        }));
-                        std::mem::swap(stream, cast);
-                        dtype = to;
-                    }
+                    Step::Scale {
+                        ref stages, select, ..
+                    } => with_type!(dtype, T => {
+                        kernels::scale::<T, STAGES>(
+                            data!(T, len),
+                            chunk.stages(stages),
+                            chunk.select(select, masks),
+                        );
+                    }),
                     Step::Arith { kind, value } => with_type!(dtype, T => {
                         let data = data!(T, len);
 

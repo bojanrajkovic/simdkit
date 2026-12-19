@@ -140,6 +140,56 @@ pub fn cast<S: Simd, A: Element + CastTo<B>, B: Element>(from: &[A], to: &mut [B
     }
 }
 
+#[inline(always)]
+fn stage<T: Element, const N: usize>(value: T, stages: &[(T, T); N]) -> T {
+    stages.iter().fold(value, |x, &(m, c)| x.mul_add(m, c))
+}
+
+/// Sets each element `x` to `x * m + c`, once for each stage `(m, c)` in order. With a mask, it
+/// then replaces the element with `otherwise` where the mask byte is clear.
+#[with_simd]
+pub fn scale<S: Simd, T: Element, const N: usize>(
+    data: &mut [T],
+    stages: [(T, T); N],
+    select: Option<(&[u8], T)>,
+) {
+    match select {
+        None => {
+            for value in data {
+                *value = stage(*value, &stages);
+            }
+        }
+        Some((mask, otherwise)) => {
+            for (value, &keep) in data.iter_mut().zip(mask) {
+                *value = stage(*value, &stages).pick(otherwise, keep);
+            }
+        }
+    }
+}
+
+/// Converts each element of `from` to `B`, applies the stages and the mask as [`scale`] does, and
+/// writes the result to `to`.
+#[with_simd]
+pub fn cast_scale<S: Simd, A: Element + CastTo<B>, B: Element, const N: usize>(
+    from: &[A],
+    to: &mut [B],
+    stages: [(B, B); N],
+    select: Option<(&[u8], B)>,
+) {
+    match select {
+        None => {
+            for (value, out) in from.iter().zip(to) {
+                *out = stage(value.cast(), &stages);
+            }
+        }
+        Some((mask, otherwise)) => {
+            for ((value, out), &keep) in from.iter().zip(to).zip(mask) {
+                *out = stage(value.cast(), &stages).pick(otherwise, keep);
+            }
+        }
+    }
+}
+
 /// Reverses the byte order of each element.
 #[with_simd]
 pub fn swap_bytes<S: Simd, T: Element>(data: &mut [T]) {

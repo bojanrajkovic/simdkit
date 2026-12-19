@@ -123,6 +123,107 @@ pub enum Step {
     Compact {
         mask: u16,
     },
+    /// Runs these consecutive steps in one loop:
+    ///
+    /// - an optional cast to a float type;
+    /// - up to [`STAGES`] arithmetic steps whose operands are arguments;
+    /// - an optional `Select` whose `otherwise` is an argument.
+    ///
+    /// `Plan::new` replaces the separate steps with this step. The loop stores each element once.
+    /// The separate steps store it once per step.
+    #[serde(skip)]
+    Scale {
+        cast: Option<DType>,
+        stages: Vec<Stage>,
+        select: Option<(u16, u16)>,
+    },
+}
+
+/// The maximum number of arithmetic steps that one `Scale` step replaces.
+pub(crate) const STAGES: usize = 3;
+
+/// An arithmetic step in a `Scale` step. Each field is the index of an argument.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    Add(u16),
+    Sub(u16),
+    Mul(u16),
+    MulAdd(u16, u16),
+}
+
+impl Stage {
+    fn of(step: &Step) -> Option<Self> {
+        match *step {
+            Step::Arith {
+                kind: Arith::Add,
+                value: Value::Arg(arg),
+            } => Some(Self::Add(arg)),
+            Step::Arith {
+                kind: Arith::Sub,
+                value: Value::Arg(arg),
+            } => Some(Self::Sub(arg)),
+            Step::Arith {
+                kind: Arith::Mul,
+                value: Value::Arg(arg),
+            } => Some(Self::Mul(arg)),
+            Step::MulAdd {
+                a: Value::Arg(a),
+                b: Value::Arg(b),
+            } => Some(Self::MulAdd(a, b)),
+            _ => None,
+        }
+    }
+}
+
+/// Merges each run of two or more steps that one `Scale` step can run into a `Scale` step.
+fn fuse(steps: Vec<Step>) -> Vec<Step> {
+    let mut fused = Vec::with_capacity(steps.len());
+    let mut rest = steps.as_slice();
+
+    while let Some(first) = rest.first() {
+        let mut taken = 0;
+        let cast = match *first {
+            Step::Cast {
+                to: to @ (DType::F32 | DType::F64),
+            } => Some(to),
+            _ => None,
+        };
+
+        taken += usize::from(cast.is_some());
+
+        let stages: Vec<Stage> = rest[taken..]
+            .iter()
+            .take(STAGES)
+            .map_while(Stage::of)
+            .collect();
+
+        taken += stages.len();
+
+        let select = match rest.get(taken) {
+            Some(&Step::Select {
+                mask,
+                otherwise: Value::Arg(otherwise),
+            }) => Some((mask, otherwise)),
+            _ => None,
+        };
+
+        taken += usize::from(select.is_some());
+
+        // A stage changes the bits of a signaling NaN, so a cast and a select alone stay apart.
+        if taken >= 2 && !stages.is_empty() {
+            fused.push(Step::Scale {
+                cast,
+                stages,
+                select,
+            });
+            rest = &rest[taken..];
+        } else {
+            fused.push(first.clone());
+            rest = &rest[1..];
+        }
+    }
+
+    fused
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -220,6 +321,8 @@ pub enum PlanError {
     UnsetMask { step: usize, mask: u16 },
     #[error("step {step} sets mask {mask}, which is already set or out of range")]
     MaskTaken { step: usize, mask: u16 },
+    #[error("step {step} is a kind of step that only `Plan::new` can add")]
+    Internal { step: usize },
     #[error("step {step} follows a compact step, but it needs one element for each input element")]
     AfterCompact { step: usize },
     #[error(
@@ -410,6 +513,7 @@ impl Checker<'_> {
                 self.mask(mask)?;
                 self.value(otherwise)?;
             }
+            Step::Scale { .. } => return Err(PlanError::Internal { step: self.step }),
             Step::Compact { mask } => {
                 self.mask(mask)?;
                 self.compacted = true;
@@ -502,6 +606,10 @@ impl Plan {
         let (dtype, compacts) = (checker.dtype, checker.compacted);
 
         let scratch = Scratch::new(spec.masks);
+        let spec = Spec {
+            steps: fuse(spec.steps),
+            ..spec
+        };
 
         Ok(Self {
             spec,
