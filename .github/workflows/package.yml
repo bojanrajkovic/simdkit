@@ -1,12 +1,13 @@
-# Builds the addon for every supported platform, packs the addons into one npm tarball, and
-# attests the tarball when the repository is public. A run for a release tag also attaches the
-# tarball to the tag's GitHub release and publishes it to npm.
+# Builds the addon for every supported platform and packs each addon into its own npm tarball. The
+# workflow also packs the simdkit package, which lists the addon packages as optional
+# dependencies, and attests the tarballs when the repository is public. A run for a release tag also attaches the
+# tarballs to the tag's GitHub release and publishes them to npm.
 name: Package
 
 on:
   push:
     tags: ["v*"]
-  # A manual run builds the tarball and uploads it as a workflow artifact.
+  # A manual run builds the tarballs and uploads them as a workflow artifact.
   workflow_dispatch:
 
 # Each job requests the permissions that it needs.
@@ -81,15 +82,15 @@ jobs:
           if-no-files-found: error
 
   tarball:
-    name: Pack and attest the tarball
+    name: Pack and attest the tarballs
     needs: addon
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
-      contents: write # uploads the tarball to the release
+      contents: write # uploads the tarballs to the release
       id-token: write # requests the certificate that signs the attestation
       attestations: write # stores the attestation
-      artifact-metadata: write # records where the attested tarball is stored
+      artifact-metadata: write # records where the attested tarballs are stored
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -108,30 +109,54 @@ jobs:
       - name: Check that the tag matches the version in package.json
         if: ${{ github.ref_type == 'tag' }}
         run: test "$(jq --raw-output .version packages/simdkit/package.json)" = "${GITHUB_REF_NAME#v}"
+      # napi creates a package under npm/ for each target, moves each addon into its package, and
+      # lists the packages as optional dependencies of simdkit. napi fails when a target has no
+      # addon. At install time, npm installs only the package whose os, cpu, and libc fields match
+      # the host. By default `napi pre-publish` also publishes the packages and creates a GitHub
+      # release; the flags turn both off, because later steps do that work.
       - name: Pack
         working-directory: packages/simdkit
         run: |
           pnpm exec tsc
-          pnpm pack
-          test "$(tar --list --file simdkit-*.tgz | grep --count '\.node$')" = 5
-      # The attestation records that this workflow built the tarball from this commit. Verify the
+          pnpm exec napi create-npm-dirs
+          pnpm exec napi artifacts --output-dir .
+          pnpm exec napi pre-publish --tag-style npm --skip-optional-publish --no-gh-release
+          mkdir tarballs
+          for package in npm/*/; do
+            cp ../../LICENSE-MIT ../../LICENSE-APACHE "$package"
+            (cd "$package" && npm pkg set 'files[]=LICENSE-*' && npm pack --pack-destination ../../tarballs)
+          done
+          npm pack --pack-destination tarballs
+      # Unpacks simdkit and this runner's addon package into node_modules, as npm installs them,
+      # and checks that simdkit loads the addon from the addon package.
+      - name: Load the addon from the unpacked tarballs
+        run: |
+          tarballs="$PWD/packages/simdkit/tarballs"
+          mkdir load-check
+          cd load-check
+          for package in simdkit simdkit-linux-x64-gnu; do
+            mkdir --parents "node_modules/$package"
+            tar --extract --file "$tarballs/$package"-[0-9]*.tgz --strip-components 1 --directory "node_modules/$package"
+          done
+          node --input-type=module --eval 'import { capabilities } from "simdkit/capabilities"; console.log(capabilities());'
+      # The attestation records that this workflow built the tarballs from this commit. Verify a
       # tarball with `gh attestation verify <file> --repo <owner>/<repo>`. GitHub stores
       # attestations only for public repositories and for private repositories that an
       # organization owns, so the step runs only when the repository is public.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         if: ${{ !github.event.repository.private }}
         with:
-          subject-path: packages/simdkit/simdkit-*.tgz
+          subject-path: packages/simdkit/tarballs/*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tarball
-          path: packages/simdkit/simdkit-*.tgz
+          name: tarballs
+          path: packages/simdkit/tarballs/*.tgz
           if-no-files-found: error
-      - name: Attach the tarball to the release
+      - name: Attach the tarballs to the release
         if: ${{ github.ref_type == 'tag' }}
-        run: gh release upload "$GITHUB_REF_NAME" packages/simdkit/simdkit-*.tgz
+        run: gh release upload "$GITHUB_REF_NAME" packages/simdkit/tarballs/*.tgz
 
-  # On npm, the package's trusted publisher is this workflow running in the GitHub environment
+  # On npm, each package's trusted publisher is this workflow running in the GitHub environment
   # named npm. The job authenticates with its GitHub identity token, which npm exchanges for a
   # publish credential. That token is the only npm credential the job uses. npm also records the
   # build's provenance with the published version.
@@ -157,5 +182,16 @@ jobs:
           install_args: node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: tarball
-      - run: npm publish simdkit-*.tgz
+          name: tarballs
+      # Publishes the addon packages before simdkit, which depends on them. The step skips a
+      # version that is already on npm, so a second run can finish a publish that failed partway.
+      - name: Publish
+        run: |
+          for tarball in simdkit-[a-z]*.tgz simdkit-[0-9]*.tgz; do
+            release="$(tar --extract --to-stdout --file "$tarball" package/package.json | jq --raw-output '.name + "@" + .version')"
+            if npm view "$release" version > /dev/null 2>&1; then
+              echo "$release is already on npm"
+            else
+              npm publish "$tarball"
+            fi
+          done

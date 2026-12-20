@@ -185,17 +185,20 @@ Bun and Deno load the same addon as Node. To test in Bun and Deno, run `bun test
 ## Package
 
 The Package workflow builds the addon for Linux on x64 and arm64, with glibc and with musl, and
-for macOS on arm64. It tests each addon and packs all five into one npm tarball. A manual run
-uploads the tarball as a workflow artifact. A run for a `v*` tag also attaches the tarball to the
-tag's GitHub release and publishes it to npm. On npm, the package's trusted publisher is this
-workflow running in the `npm` environment, so the publish job authenticates with its GitHub
-identity token in place of a stored npm token.
+for macOS on arm64. It tests each addon and packs it into its own npm package, such as
+`simdkit-linux-x64-gnu`. The `simdkit` package lists these packages as optional dependencies, so
+npm downloads only the addon that matches the host.
+
+A manual run uploads the packages' tarballs as a workflow artifact. A run for a `v*` tag also
+attaches the tarballs to the tag's GitHub release and publishes them to npm. On npm, each
+package's trusted publisher is this workflow running in the `npm` environment, so the publish job
+authenticates with its GitHub identity token in place of a stored npm token.
 
 The Release workflow runs Release Please, which reads the commits on `main` and keeps open a pull
 request that bumps the version. When that pull request merges, Release Please creates the
 `v<version>` tag and the GitHub release.
 
-The workflow attests the tarball only when the repository is public, because GitHub rejects an
+The Package workflow attests the tarballs only when the repository is public, because GitHub rejects an
 attestation for a private repository that a user owns. Verify an attested tarball with
 `gh attestation verify <file> --repo <owner>/<repo>`.
 

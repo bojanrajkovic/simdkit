@@ -4,6 +4,9 @@ node_modules/
 packages/simdkit/native.js
 packages/simdkit/native.d.ts
 packages/simdkit/dist/
-# `pnpm pack` copies these from the repository root into the tarball.
+# The Package workflow writes the addon packages and the tarballs here.
+packages/simdkit/npm/
+packages/simdkit/tarballs/
+# `npm pack` copies these from the repository root into the tarball.
 packages/simdkit/LICENSE-*
 packages/simdkit/README.md
