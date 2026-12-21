@@ -1,6 +1,6 @@
 {
   "name": "simdkit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "SIMD array primitives for JavaScript and TypeScript, written in Rust",
   "repository": {
     "type": "git",
